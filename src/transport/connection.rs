@@ -179,7 +179,7 @@ impl Client {
         let timeout = budget.milliseconds()?;
         let security = options.security.raw()?;
         let fallback = match options.discovery_fallback {
-            None => u32::MAX,
+            None => xipc_sys::INFINITE,
             Some(duration) if duration.is_zero() => return Err(Error::InvalidConfig),
             Some(duration) => Wait::For(duration).milliseconds()?,
         };
@@ -232,9 +232,9 @@ impl Client {
         };
         let mut conn = Owned::new(options.namespace)?;
         let mut id = 0;
-        let mut channel_name = [0_u8; 65];
+        let mut channel_name = [0_u8; xipc_sys::DISPATCH_MAX_NAME as usize + 1];
         // SAFETY: нулевой уникальный conn, живые C-строки/параметры/токен;
-        // выходной массив имеет требуемые C 65 байт. C не сохраняет указатели.
+        // выходной массив имеет требуемый C размер: предел имени и NUL. C не сохраняет указатели.
         let code = unsafe {
             xipc_sys::xipc_dispatch_connect(
                 lobby.as_ptr(),
@@ -279,7 +279,7 @@ impl Client {
         let ms = budget.milliseconds()?;
         let security = options.security.raw()?;
         let discovery_fallback_ms = match options.discovery_fallback {
-            None => u32::MAX,
+            None => xipc_sys::INFINITE,
             Some(duration) if duration.is_zero() => return Err(Error::InvalidConfig),
             Some(duration) => Wait::For(duration).milliseconds()?,
         };
@@ -294,7 +294,7 @@ impl Client {
             security: &raw const security,
         };
         let mut conn = Owned::new(options.namespace)?;
-        let mut slot = u32::MAX;
+        let mut slot = xipc_sys::MULTI_NO_SLOT;
         // SAFETY: уникальный нулевой conn, строки/параметры/токен живы весь
         // вызов. Namespace удерживается conn, claim освобождается C free.
         let code = unsafe {
@@ -308,7 +308,7 @@ impl Client {
             )
         };
         conn.status(code)?;
-        if slot >= 256 {
+        if slot >= xipc_sys::MULTI_MAX_SLOTS {
             return Err(Error::InvalidCoreResult);
         }
         Ok((Self(conn), slot))

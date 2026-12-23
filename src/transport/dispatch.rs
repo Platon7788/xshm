@@ -8,7 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use xipc_sys::event;
+use xipc_sys::{event, reason, status};
 
 /// Данные регистрации: PID заявлен пиром, а не является аутентификацией.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,7 +22,7 @@ pub struct Registration {
 }
 impl Registration {
     fn copy_from(raw: &xipc_sys::Registration) -> Result<Self> {
-        if raw.name_len > 64 {
+        if u32::from(raw.name_len) > xipc_sys::DISPATCH_MAX_NAME {
             return Err(Error::InvalidCoreResult);
         }
         let name = std::str::from_utf8(&raw.name[..usize::from(raw.name_len)])
@@ -220,7 +220,7 @@ impl DispatchServer {
         callback: Option<Box<Admit>>,
     ) -> Result<Self> {
         let count = options.max_clients;
-        if !(1..=256).contains(&count) {
+        if !(1..=xipc_sys::DISPATCH_MAX_SLOTS).contains(&count) {
             return Err(Error::InvalidConfig);
         }
         let lobby = CString::new(lobby)?;
@@ -297,11 +297,11 @@ impl DispatchServer {
         let cap = u32::try_from(buffer.len()).map_err(|_| Error::LengthTooLarge)?;
         let ms = wait.milliseconds()?;
         let mut raw = xipc_sys::DispatchEvent {
-            kind: 0,
+            kind: event::TIMEOUT,
             client_id: 0,
             len: 0,
-            reason: 0,
-            error: 0,
+            reason: reason::NONE,
+            error: status::OK,
             reg: std::ptr::null(),
         };
         // SAFETY: уникальный owner-thread, неподвижный callback/namespace;

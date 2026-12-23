@@ -3,6 +3,39 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "build/abi.rs"]
+mod abi;
+
+/// Переменные, от которых зависит результат CMake, MSBuild, cl и ml.
+/// `CFLAGS_<цель>` CMake не читает, но ими настраивают C-код в Cargo.
+const ENVIRONMENT: [&str; 25] = [
+    "XIPC_SOURCE_DIR",
+    "XIPC_SDK_PREFIX",
+    "CMAKE",
+    "CMAKE_GENERATOR",
+    "CMAKE_GENERATOR_INSTANCE",
+    "CMAKE_GENERATOR_PLATFORM",
+    "CMAKE_GENERATOR_TOOLSET",
+    "CMAKE_TOOLCHAIN_FILE",
+    "CC",
+    "CL",
+    "_CL_",
+    "ML",
+    "LINK",
+    "_LINK_",
+    "CFLAGS",
+    "TARGET_CFLAGS",
+    "HOST_CFLAGS",
+    "ASMFLAGS",
+    "ASM_MASMFLAGS",
+    "VSINSTALLDIR",
+    "VisualStudioVersion",
+    "PlatformToolset",
+    "VCToolsVersion",
+    "WindowsSDKVersion",
+    "WindowsTargetPlatformVersion",
+];
+
 fn run(command: &mut Command) {
     let status = command.status().expect("не удалось запустить CMake");
     assert!(status.success(), "ошибка сборки C ABI: {command:?}");
@@ -21,41 +54,74 @@ fn normalized(path: PathBuf) -> PathBuf {
     PathBuf::from(text.replace('\\', "/"))
 }
 
-fn watch(directory: &Path) {
-    for item in fs::read_dir(directory).expect("не удалось прочитать исходники C")
-    {
-        let path = item.expect("ошибка каталога C").path();
-        if path.is_dir() {
-            let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if !name.starts_with('.') && !name.starts_with("build") && name != "target" {
-                watch(&path);
-            }
-        } else if matches!(
-            path.extension().and_then(|s| s.to_str()),
-            Some("c" | "h" | "asm" | "cmake" | "in")
-        ) || path.file_name().is_some_and(|s| s == "CMakeLists.txt")
+/// Каталог из переменной окружения. Скрипт запускается в каталоге xipc-sys, а
+/// не там, где вызван cargo, поэтому относительный путь указал бы не туда.
+fn input(key: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(env::var_os(key)?);
+    assert!(
+        path.is_absolute(),
+        "{key} должен быть абсолютным путём, получено {path:?}. Путь относительно \
+         проекта задайте в .cargo/config.toml: \
+         [env] {key} = {{ value = \"путь\", relative = true }}"
+    );
+    assert!(path.is_dir(), "{key}: нет каталога {}", path.display());
+    Some(normalized(path))
+}
+
+/// Следить за файлом или деревом. Правки и новые файлы cargo находит во всём
+/// дереве сам, а удаление видит только в каталоге, названном явно.
+fn watch(path: &Path) {
+    println!("cargo::rerun-if-changed={}", path.display());
+    if path.is_dir() {
+        for item in fs::read_dir(path).expect("не удалось прочитать каталог C")
         {
-            println!("cargo::rerun-if-changed={}", path.display());
+            let item = item.expect("ошибка каталога C").path();
+            if item.is_dir() {
+                watch(&item);
+            }
         }
     }
 }
 
+/// Обновление Visual Studio меняет компилятор, не меняя переменных окружения.
+fn watch_toolset(probe: &Path) {
+    let compiler = fs::read_to_string(probe.join("compiler.txt")).expect("compiler.txt");
+    let compiler = Path::new(compiler.trim());
+    watch(compiler);
+    let default = "Auxiliary/Build/Microsoft.VCToolsVersion.default.txt";
+    for directory in compiler.ancestors() {
+        let version = directory.join(default);
+        if version.is_file() {
+            watch(&version);
+            break;
+        }
+    }
+}
+
+/// Всё, кроме исходников, от чего зависят объекты ядра. MSBuild не учитывает
+/// CL и _CL_ и оставил бы старые; путь набора инструментов есть в кэше CMake.
+fn core_settings(build: &Path) -> String {
+    let cache = fs::read_to_string(build.join("CMakeCache.txt")).expect("CMakeCache.txt");
+    let environment = ENVIRONMENT.map(|key| (key, env::var_os(key)));
+    format!("{environment:?}\n{cache}")
+}
+
 fn main() {
-    for key in [
-        "XIPC_SOURCE_DIR",
-        "XIPC_SDK_PREFIX",
-        "CMAKE",
-        "CMAKE_GENERATOR",
-    ] {
+    for key in ENVIRONMENT {
         println!("cargo::rerun-if-env-changed={key}");
     }
-    println!("cargo::rerun-if-changed=native");
+    // Нужен явно: при любом rerun-if-changed cargo следит только за названным.
+    watch(Path::new("src/lib.rs"));
+    watch(Path::new("native"));
     let target = env::var("TARGET").expect("TARGET");
     let platform = match target.as_str() {
         "x86_64-pc-windows-msvc" => "x64",
         "i686-pc-windows-msvc" => "Win32",
         _ => panic!("xipc-sys поддерживает только Windows MSVC x86/x64, получено {target}"),
     };
+    for form in [target.clone(), target.replace('-', "_")] {
+        println!("cargo::rerun-if-env-changed=CFLAGS_{form}");
+    }
     if let Ok(generator) = env::var("CMAKE_GENERATOR") {
         assert!(
             generator.starts_with("Visual Studio "),
@@ -63,6 +129,18 @@ fn main() {
         );
     }
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    // До сборки ядра: ошибка в объявлениях не должна ждать его компиляции.
+    let declarations = fs::read_to_string("src/lib.rs").expect("src/lib.rs");
+    let pointer = if platform == "x64" { 8 } else { 4 };
+    let checks = abi::generate(&declarations, pointer)
+        .and_then(|checks| abi::check_counts(checks.counts).map(|()| checks))
+        .unwrap_or_else(|error| panic!("проверка C ABI: {error}"));
+    let generated = out.join("abi");
+    fs::create_dir_all(&generated).expect("OUT_DIR/abi");
+    fs::write(generated.join("abi_generated.h"), checks.c).expect("abi_generated.h");
+    fs::write(generated.join("abi_packed.h"), checks.packed).expect("abi_packed.h");
+    fs::write(out.join("abi_layout.rs"), checks.rust).expect("abi_layout.rs");
+
     let cmake = env::var_os("CMAKE").unwrap_or_else(|| "cmake".into());
     // Rust debug тоже использует обычный CRT. C всегда собирается Release,
     // а статический/динамический CRT выбирается по целевым фичам rustc.
@@ -72,19 +150,23 @@ fn main() {
     } else {
         "MultiThreadedDLL"
     };
-    let source = env::var_os("XIPC_SOURCE_DIR");
-    let sdk = env::var_os("XIPC_SDK_PREFIX");
+    let source = input("XIPC_SOURCE_DIR");
+    let sdk = input("XIPC_SDK_PREFIX");
     assert!(
         !(source.is_some() && sdk.is_some()),
         "задайте только XIPC_SOURCE_DIR либо XIPC_SDK_PREFIX"
     );
+    // Установка не удаляет заголовки, которых в источнике больше нет, а в
+    // режиме готового SDK прежняя сборка ядра только вводила бы в заблуждение.
+    let built = out.join("sdk");
+    if built.exists() {
+        fs::remove_dir_all(&built).expect("не удалось очистить OUT_DIR/sdk");
+    }
     let prefix = if let Some(source) = source {
-        let source = normalized(PathBuf::from(source));
-        watch(&source);
-        let syscalls = source.parent().expect("родитель ipc").join("syscalls");
-        watch(&syscalls);
+        for part in ["CMakeLists.txt", "cmake", "include", "src", "../syscalls"] {
+            watch(&source.join(part));
+        }
         let build = out.join("c-core");
-        let prefix = out.join("sdk");
         run(Command::new(&cmake)
             .arg("--fresh")
             .arg("-S")
@@ -93,26 +175,38 @@ fn main() {
             .arg(&build)
             .args(["-A", platform, "-DXIPC_CRT_FREE=OFF", "-DXIPC_INSTALL=ON"])
             .arg(format!("-DCMAKE_MSVC_RUNTIME_LIBRARY={runtime}"))
-            .arg(format!("-DCMAKE_INSTALL_PREFIX={}", prefix.display())));
-        run(Command::new(&cmake)
+            .arg(format!("-DCMAKE_INSTALL_PREFIX={}", built.display())));
+        let stamp = out.join("c-core.settings");
+        let settings = core_settings(&build);
+        let mut compile = Command::new(&cmake);
+        compile
             .arg("--build")
             .arg(&build)
-            .args(["--config", "Release"]));
+            .args(["--config", "Release"]);
+        if fs::read_to_string(&stamp).ok().as_ref() != Some(&settings) {
+            compile.arg("--clean-first");
+        }
+        // Прерванная сборка могла оставить объекты с другими настройками.
+        let _ = fs::remove_file(&stamp);
+        run(&mut compile);
+        fs::write(&stamp, settings).expect("OUT_DIR/c-core.settings");
         run(Command::new(&cmake)
             .arg("--install")
             .arg(&build)
             .args(["--config", "Release"]));
-        prefix
+        built
     } else {
-        normalized(PathBuf::from(sdk.expect(
+        let prefix = sdk.expect(
             "задайте XIPC_SOURCE_DIR=<xhook/ipc> или XIPC_SDK_PREFIX=<установленный hosted SDK>",
-        )))
+        );
+        // Только готовый SDK: собранный здесь новее отметки cargo, и слежение
+        // за ним пересобирало бы крейт после каждой сборки ядра.
+        watch(&prefix.join("include/xipc"));
+        watch(&prefix.join("lib/xipc.lib"));
+        prefix
     };
     let header = prefix.join("include/xipc/types.h");
     let archive = prefix.join("lib/xipc.lib");
-    watch(&prefix.join("include/xipc"));
-    println!("cargo::rerun-if-changed={}", header.display());
-    println!("cargo::rerun-if-changed={}", archive.display());
     assert!(
         archive.is_file(),
         "нет Release xipc.lib: {}",
@@ -144,14 +238,26 @@ fn main() {
         .args(["-A", platform])
         .arg(format!("-DXIPC_ARCHIVE={}", archive.display()))
         .arg(format!("-DXIPC_RUNTIME={runtime}"))
+        .arg(format!("-DXIPC_GENERATED={}", generated.display()))
         .arg(format!(
             "-DXIPC_INCLUDE={}",
             prefix.join("include").display()
         )));
-    run(Command::new(&cmake)
+    watch_toolset(&probe);
+    let mut check = Command::new(&cmake);
+    check
         .arg("--build")
         .arg(&probe)
-        .args(["--config", "Release"]));
+        .args(["--config", "Release", "--clean-first"]);
+    assert!(
+        check
+            .status()
+            .expect("не удалось запустить CMake")
+            .success(),
+        "объявления xipc-sys не совпали с заголовками C в {}: \
+         строки src/lib.rs названы выше в ошибках компилятора C",
+        prefix.join("include").display()
+    );
     println!(
         "cargo::rustc-link-search=native={}",
         prefix.join("lib").display()

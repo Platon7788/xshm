@@ -108,7 +108,7 @@ impl MultiServer {
     /// Создать 1..=256 каналов. При ошибке C освобождает частично созданные
     /// ресурсы; Rust освобождает аллокацию и удерживаемое пространство имён.
     pub fn bind(base: &str, count: u32, options: MultiOptions) -> Result<Self> {
-        if !(1..=256).contains(&count) {
+        if !(1..=xipc_sys::MULTI_MAX_SLOTS).contains(&count) {
             return Err(Error::InvalidConfig);
         }
         let base = CString::new(base)?;
@@ -174,7 +174,7 @@ impl MultiServer {
             event::TIMEOUT => Ok(MultiEvent::Timeout),
             event::WAKE => Ok(MultiEvent::Wake),
             event::ERROR => Ok(MultiEvent::Fault {
-                slot: if raw.slot == u32::MAX {
+                slot: if raw.slot == xipc_sys::MULTI_NO_SLOT {
                     None
                 } else {
                     if raw.slot as usize >= self.slots.len() {

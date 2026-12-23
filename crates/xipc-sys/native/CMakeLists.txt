@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 4.0)
 project(xipc_rust_abi LANGUAGES C)
+# build.rs watches the compiler: a Visual Studio update replaces it silently.
+file(WRITE "${CMAKE_BINARY_DIR}/compiler.txt" "${CMAKE_C_COMPILER}")
 get_filename_component(_compiler_dir "${CMAKE_C_COMPILER}" DIRECTORY)
 find_program(_dumpbin dumpbin HINTS "${_compiler_dir}" REQUIRED)
 execute_process(COMMAND "${_dumpbin}" /headers "${XIPC_ARCHIVE}"
@@ -39,7 +41,7 @@ if(_directives MATCHES "DEFAULTLIB:${_wrong}" OR
         "xipc.lib CRT mismatch: use a hosted Release SDK built with "
         "XIPC_CRT_FREE=OFF and CMAKE_MSVC_RUNTIME_LIBRARY=${XIPC_RUNTIME}")
 endif()
-add_library(xipc_rust_abi OBJECT abi_check.c)
-target_include_directories(xipc_rust_abi PRIVATE "${XIPC_INCLUDE}")
+add_library(xipc_rust_abi OBJECT abi_check.c abi_packed.c)
+target_include_directories(xipc_rust_abi PRIVATE "${XIPC_INCLUDE}" "${XIPC_GENERATED}")
 target_compile_options(xipc_rust_abi PRIVATE /W4 /WX)
 set_target_properties(xipc_rust_abi PROPERTIES C_STANDARD 23)

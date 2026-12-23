@@ -1,8 +1,35 @@
 //! Низкоуровневый C ABI. Указатели соединений принадлежат C-аллокатору.
 //! Все вызовы одного соединения обязаны быть последовательными.
+//!
+//! Объявления этого файла при сборке сверяет с заголовками C компилятор C:
+//! значения констант, сигнатуры, размер, выравнивание и поля структур. Проверку
+//! создаёт `build/abi.rs` из текста файла, поэтому здесь допустимы только
+//! известные ему формы: любая другая останавливает сборку.
 use std::ffi::{c_char, c_void};
 
-/// Коды `xipc_status`; каждое значение сверено с C в native/abi_check.c.
+/// Ожидание без срока.
+pub const INFINITE: u32 = 0xFFFF_FFFF;
+/// Предел слотов Multi.
+pub const MULTI_MAX_SLOTS: u32 = 256;
+/// Значение `MultiEvent::slot`, когда событие не относится к слоту.
+pub const MULTI_NO_SLOT: u32 = 0xFFFF_FFFF;
+/// Предел клиентов Dispatch.
+pub const DISPATCH_MAX_SLOTS: u32 = 256;
+/// Предел имени клиента Dispatch в байтах, без завершающего NUL.
+pub const DISPATCH_MAX_NAME: u32 = 64;
+
+/// Перечисление C `xipc_status`; значения — в [`status`].
+pub type Status = i32;
+/// Перечисление C `xipc_disconnect_reason`; значения — в [`reason`].
+pub type DisconnectReason = i32;
+/// Перечисление C `xipc_security_kind`; значения — в [`security`].
+pub type SecurityKind = i32;
+/// Перечисление C `xipc_multi_event_kind`; значения — в [`event`].
+pub type MultiEventKind = i32;
+/// Перечисление C `xipc_dispatch_event_kind`; значения — в [`event`].
+pub type DispatchEventKind = i32;
+
+/// Коды `xipc_status`.
 pub mod status {
     pub const OK: i32 = 0;
     pub const INVALID_ARG: i32 = 1;
@@ -47,6 +74,13 @@ pub mod event {
     pub const DISCONNECT: i32 = 3;
     pub const WAKE: i32 = 4;
     pub const ERROR: i32 = 5;
+}
+/// Политики доступа `xipc_security_kind`.
+pub mod security {
+    pub const CURRENT_USER: i32 = 0;
+    pub const CURRENT_USER_ALLOW_LOW: i32 = 1;
+    pub const EVERYONE: i32 = 2;
+    pub const DESCRIPTOR: i32 = 3;
 }
 /// Маска готовности `xipc_wait_activity`.
 pub mod ready {
@@ -132,11 +166,11 @@ pub struct DispatchClientOptions {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct DispatchEvent {
-    pub kind: i32,
+    pub kind: DispatchEventKind,
     pub client_id: u32,
     pub len: u32,
-    pub reason: i32,
-    pub error: i32,
+    pub reason: DisconnectReason,
+    pub error: Status,
     pub reg: *const Registration,
 }
 
@@ -159,7 +193,7 @@ pub struct Layout {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct Security {
-    pub kind: i32,
+    pub kind: SecurityKind,
     pub descriptor: *const c_void,
     pub descriptor_len: u32,
 }
@@ -184,11 +218,11 @@ pub struct MultiOptions {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MultiEvent {
-    pub kind: i32,
+    pub kind: MultiEventKind,
     pub slot: u32,
     pub len: u32,
-    pub reason: i32,
-    pub error: i32,
+    pub reason: DisconnectReason,
+    pub error: Status,
 }
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -210,44 +244,12 @@ pub struct ClientWaitOptions {
     pub ns: *const Namespace,
 }
 
-const _: () = {
-    assert!(size_of::<Layout>() == 24);
-    assert!(size_of::<MultiEvent>() == 20);
-    assert!(size_of::<Registration>() == 72);
-    assert!(std::mem::offset_of!(Registration, name) == 7);
-    assert!(std::mem::offset_of!(DispatchOptions, channel_layout) == 36);
-    assert!(std::mem::offset_of!(ChannelConfig, security) == 24);
-    if cfg!(target_pointer_width = "64") {
-        assert!(size_of::<Security>() == 24 && size_of::<ChannelConfig>() == 56);
-        assert!(std::mem::offset_of!(ChannelConfig, ns) == 48);
-        assert!(size_of::<MultiOptions>() == 64);
-        assert!(size_of::<MultiClientOptions>() == 32);
-        assert!(std::mem::offset_of!(MultiClientOptions, security) == 24);
-        assert!(size_of::<DispatchOptions>() == 112);
-        assert!(size_of::<DispatchClientOptions>() == 48);
-        assert!(size_of::<DispatchEvent>() == 32);
-        assert!(size_of::<ClientWaitOptions>() == 32);
-        assert!(std::mem::offset_of!(ClientWaitOptions, security) == 16);
-        assert!(std::mem::offset_of!(DispatchOptions, admit) == 96);
-        assert!(std::mem::offset_of!(DispatchEvent, reg) == 24);
-    } else {
-        assert!(size_of::<Security>() == 12 && size_of::<ChannelConfig>() == 40);
-        assert!(std::mem::offset_of!(ChannelConfig, ns) == 36);
-        assert!(size_of::<MultiOptions>() == 44);
-        assert!(size_of::<MultiClientOptions>() == 20);
-        assert!(std::mem::offset_of!(MultiClientOptions, security) == 16);
-        assert!(size_of::<DispatchOptions>() == 84);
-        assert!(size_of::<DispatchClientOptions>() == 28);
-        assert!(size_of::<DispatchEvent>() == 24);
-        assert!(size_of::<ClientWaitOptions>() == 20);
-        assert!(std::mem::offset_of!(ClientWaitOptions, security) == 12);
-        assert!(std::mem::offset_of!(DispatchOptions, admit) == 76);
-        assert!(std::mem::offset_of!(DispatchEvent, reg) == 20);
-    }
-};
+// Размер, выравнивание и смещения каждой структуры глазами rustc. Те же числа
+// в OUT_DIR проверяет компилятор C.
+include!(concat!(env!("OUT_DIR"), "/abi_layout.rs"));
 
-// SAFETY: объявления соответствуют public-заголовкам xipc ABI 2;
-// размеры repr(C)-структур проверены и rustc, и C-компилятором при сборке.
+// SAFETY: сигнатуры и раскладки совпадают с public-заголовками xipc ABI 2:
+// при сборке каждое объявление ниже сверено компилятором C.
 unsafe extern "C" {
     pub fn xipc_client_wait_options_default() -> ClientWaitOptions;
     pub fn xipc_client_connect_wait(
@@ -256,23 +258,23 @@ unsafe extern "C" {
         options: *const ClientWaitOptions,
         timeout: u32,
         cancel: *mut c_void,
-    ) -> i32;
+    ) -> Status;
     pub fn xipc_wait_for_space(
         conn: *mut Conn,
         payload_len: u32,
         timeout: u32,
         cancel: *mut c_void,
-    ) -> i32;
+    ) -> Status;
     pub fn xipc_wait_activity(
         conn: *mut Conn,
         pending_len: u32,
         timeout: u32,
         cancel: *mut c_void,
         ready: *mut u32,
-        reason: *mut i32,
-    ) -> i32;
+        reason: *mut DisconnectReason,
+    ) -> Status;
     pub fn xipc_conn_layout(conn: *const Conn) -> *const Layout;
-    pub fn xipc_process_exit_open(pid: u32, handle: *mut *mut c_void) -> i32;
+    pub fn xipc_process_exit_open(pid: u32, handle: *mut *mut c_void) -> Status;
     pub fn xipc_process_exit_close(handle: *mut c_void);
     pub fn xipc_dispatch_options_default() -> DispatchOptions;
     pub fn xipc_dispatch_client_options_default() -> DispatchClientOptions;
@@ -284,24 +286,28 @@ unsafe extern "C" {
         count: u32,
         lobby: *const c_char,
         options: *const DispatchOptions,
-    ) -> i32;
+    ) -> Status;
     pub fn xipc_dispatch_server_next(
         server: *mut Dispatch,
         buffer: *mut c_void,
         capacity: u32,
         timeout: u32,
         event: *mut DispatchEvent,
-    ) -> i32;
+    ) -> Status;
     pub fn xipc_dispatch_try_send(
         server: *mut Dispatch,
         id: u32,
         data: *const c_void,
         len: u32,
-    ) -> i32;
-    pub fn xipc_dispatch_send(server: *mut Dispatch, id: u32, data: *const c_void, len: u32)
-    -> i32;
-    pub fn xipc_dispatch_disconnect_client(server: *mut Dispatch, id: u32) -> i32;
-    pub fn xipc_dispatch_wake(server: *mut Dispatch) -> i32;
+    ) -> Status;
+    pub fn xipc_dispatch_send(
+        server: *mut Dispatch,
+        id: u32,
+        data: *const c_void,
+        len: u32,
+    ) -> Status;
+    pub fn xipc_dispatch_disconnect_client(server: *mut Dispatch, id: u32) -> Status;
+    pub fn xipc_dispatch_wake(server: *mut Dispatch) -> Status;
     pub fn xipc_dispatch_connect(
         lobby: *const c_char,
         revision: u16,
@@ -311,38 +317,43 @@ unsafe extern "C" {
         conn: *mut Conn,
         id: *mut u32,
         channel_name: *mut c_char,
-    ) -> i32;
+    ) -> Status;
     pub fn xipc_conn_alloc() -> *mut Conn;
     pub fn xipc_conn_free(conn: *mut Conn);
     pub fn xipc_channel_config_default() -> ChannelConfig;
-    pub fn xipc_layout_validate(layout: *const Layout) -> i32;
+    pub fn xipc_layout_validate(layout: *const Layout) -> Status;
     pub fn xipc_server_start(
         conn: *mut Conn,
         name: *const c_char,
         config: *const ChannelConfig,
-    ) -> i32;
-    pub fn xipc_server_accept(conn: *mut Conn, timeout: u32, cancel: *mut c_void) -> i32;
-    pub fn xipc_server_disconnect(conn: *mut Conn) -> i32;
+    ) -> Status;
+    pub fn xipc_server_accept(conn: *mut Conn, timeout: u32, cancel: *mut c_void) -> Status;
+    pub fn xipc_server_disconnect(conn: *mut Conn) -> Status;
     pub fn xipc_client_connect(
         conn: *mut Conn,
         name: *const c_char,
         ns: *const Namespace,
         timeout: u32,
         cancel: *mut c_void,
-    ) -> i32;
-    pub fn xipc_send(conn: *mut Conn, data: *const c_void, len: u32, overwritten: *mut u32) -> i32;
-    pub fn xipc_try_send(conn: *mut Conn, data: *const c_void, len: u32) -> i32;
-    pub fn xipc_recv(conn: *mut Conn, data: *mut c_void, capacity: u32, len: *mut u32) -> i32;
+    ) -> Status;
+    pub fn xipc_send(
+        conn: *mut Conn,
+        data: *const c_void,
+        len: u32,
+        overwritten: *mut u32,
+    ) -> Status;
+    pub fn xipc_try_send(conn: *mut Conn, data: *const c_void, len: u32) -> Status;
+    pub fn xipc_recv(conn: *mut Conn, data: *mut c_void, capacity: u32, len: *mut u32) -> Status;
     pub fn xipc_wait_readable(
         conn: *mut Conn,
         timeout: u32,
         cancel: *mut c_void,
-        reason: *mut i32,
-    ) -> i32;
+        reason: *mut DisconnectReason,
+    ) -> Status;
     pub fn xipc_is_connected(conn: *const Conn) -> bool;
     pub fn xipc_peer_pid(conn: *const Conn) -> u32;
     pub fn xipc_conn_generation(conn: *const Conn) -> u32;
-    pub fn xipc_conn_end_reason(conn: *const Conn) -> i32;
+    pub fn xipc_conn_end_reason(conn: *const Conn) -> DisconnectReason;
     pub fn xipc_namespace_alloc() -> *mut Namespace;
     pub fn xipc_namespace_free(ns: *mut Namespace);
     pub fn xipc_namespace_open(
@@ -350,8 +361,8 @@ unsafe extern "C" {
         boundary: *const c_char,
         alias: *const c_char,
         security: *const Security,
-    ) -> i32;
-    pub fn xipc_lobby_exists(name: *const core::ffi::c_char, ns: *const Namespace) -> bool;
+    ) -> Status;
+    pub fn xipc_lobby_exists(name: *const c_char, ns: *const Namespace) -> bool;
     pub fn xipc_beacon_alloc() -> *mut Beacon;
     pub fn xipc_beacon_free(beacon: *mut Beacon);
     pub fn xipc_beacon_open(
@@ -359,12 +370,12 @@ unsafe extern "C" {
         name: *const c_char,
         security: *const Security,
         ns: *const Namespace,
-    ) -> i32;
-    pub fn xipc_beacon_unnamed(beacon: *mut Beacon) -> i32;
-    pub fn xipc_beacon_raise(beacon: *mut Beacon) -> i32;
-    pub fn xipc_beacon_lower(beacon: *mut Beacon) -> i32;
-    pub fn xipc_beacon_clear_if_stale(beacon: *mut Beacon, cleared: *mut bool) -> i32;
-    pub fn xipc_beacon_wait(beacon: *const Beacon, timeout: u32) -> i32;
+    ) -> Status;
+    pub fn xipc_beacon_unnamed(beacon: *mut Beacon) -> Status;
+    pub fn xipc_beacon_raise(beacon: *mut Beacon) -> Status;
+    pub fn xipc_beacon_lower(beacon: *mut Beacon) -> Status;
+    pub fn xipc_beacon_clear_if_stale(beacon: *mut Beacon, cleared: *mut bool) -> Status;
+    pub fn xipc_beacon_wait(beacon: *const Beacon, timeout: u32) -> Status;
     pub fn xipc_beacon_handle(beacon: *const Beacon) -> *mut c_void;
     pub fn xipc_wait_any(handles: *const *mut c_void, count: u32, timeout: u32) -> i32;
     pub fn xipc_multi_options_default() -> MultiOptions;
@@ -377,19 +388,23 @@ unsafe extern "C" {
         count: u32,
         base: *const c_char,
         options: *const MultiOptions,
-    ) -> i32;
+    ) -> Status;
     pub fn xipc_multi_next(
         server: *mut Multi,
         buffer: *mut c_void,
         capacity: u32,
         timeout: u32,
         event: *mut MultiEvent,
-    ) -> i32;
-    pub fn xipc_multi_try_send(server: *mut Multi, slot: u32, data: *const c_void, len: u32)
-    -> i32;
-    pub fn xipc_multi_send(server: *mut Multi, slot: u32, data: *const c_void, len: u32) -> i32;
-    pub fn xipc_multi_disconnect_client(server: *mut Multi, slot: u32) -> i32;
-    pub fn xipc_multi_wake(server: *mut Multi) -> i32;
+    ) -> Status;
+    pub fn xipc_multi_try_send(
+        server: *mut Multi,
+        slot: u32,
+        data: *const c_void,
+        len: u32,
+    ) -> Status;
+    pub fn xipc_multi_send(server: *mut Multi, slot: u32, data: *const c_void, len: u32) -> Status;
+    pub fn xipc_multi_disconnect_client(server: *mut Multi, slot: u32) -> Status;
+    pub fn xipc_multi_wake(server: *mut Multi) -> Status;
     pub fn xipc_multi_client_connect(
         conn: *mut Conn,
         base: *const c_char,
@@ -397,5 +412,5 @@ unsafe extern "C" {
         timeout: u32,
         cancel: *mut c_void,
         slot: *mut u32,
-    ) -> i32;
+    ) -> Status;
 }

@@ -22,9 +22,23 @@ cargo test --workspace
 
 The SDK architecture and static/dynamic Release CRT must match Rust.
 This repository uses static CRT for both targets. Debug CRT and CRT-free
-archives are rejected by the Rust build. ABI sizes, offsets, constants,
-version, library architecture and CRT are checked before linking.
+archives are rejected by the Rust build. The C compiler checks every xipc-sys
+declaration against the xipc headers: constants, signatures, structure layout
+and field types. Version, library architecture and CRT are checked as well.
+A new C enum code or structure field stops the build until xipc-sys knows it.
 A missing build input is an error; there is no alternate backend.
+
+Both variables take an absolute path. For a path relative to the project, let
+Cargo resolve it in `.cargo/config.toml`:
+
+```toml
+[env]
+XIPC_SDK_PREFIX = { value = "sdk/xipc-x64", relative = true }
+```
+
+A change of either input, CRT, compiler flags or toolset rebuilds xipc-sys.
+Cargo compares file times, and installing an SDK keeps the original ones: after
+replacing an SDK in place run `cargo clean -p xipc-sys`, or use a new prefix.
 
 ```toml
 [dependencies]
@@ -86,6 +100,10 @@ GitHub CI is not used; builds and release validation run locally.
 `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`,
 `cargo fmt --all --check`, and `RUSTDOCFLAGS='-D warnings' cargo doc --workspace
 --no-deps` are required. Run Debug and Release on both MSVC targets.
+After changing xipc-sys, its build script or the C headers, also run
+`cargo test -p xipc-sys --test build_script -- --ignored` with `XIPC_SOURCE_DIR`
+on both targets: it breaks copies of the crate and headers
+and expects the build to fail.
 The `interop_peer` example is used by xhook's six native interop suites;
 its stable scenario names are a test CLI, not compatibility aliases in xshm.
 

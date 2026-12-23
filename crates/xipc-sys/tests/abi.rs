@@ -1,0 +1,187 @@
+//! Разбор `src/lib.rs`, из которого build.rs создаёт проверку C ABI.
+#[path = "../build/abi.rs"]
+mod abi;
+
+const SOURCE: &str = include_str!("../src/lib.rs");
+const INCLUDE: &str = r#"include!(concat!(env!("OUT_DIR"), "/abi_layout.rs"));"#;
+
+fn generate(text: &str) -> abi::Checks {
+    abi::generate(&format!("{text}\n{INCLUDE}"), 8).expect("разбор")
+}
+
+fn refused(text: &str, expected: &str) {
+    let error = abi::generate(&format!("{INCLUDE}\n{text}"), 8).expect_err(text);
+    assert!(error.contains(expected), "{text}: {error}");
+}
+
+#[test]
+fn every_declaration_of_the_crate_is_checked() {
+    for pointer in [4, 8] {
+        let checks = abi::generate(SOURCE, pointer).unwrap();
+        abi::check_counts(checks.counts).unwrap();
+        // Независимо от разбора: строки файла, начинающие объявление.
+        let starts = |prefix: &str| {
+            let lines = SOURCE.lines().map(str::trim_start);
+            lines.filter(|line| line.starts_with(prefix)).count()
+        };
+        let abi::Counts {
+            constants,
+            enums,
+            opaque,
+            structs,
+            fields,
+            callbacks,
+            functions,
+        } = checks.counts;
+        assert_eq!(functions, starts("pub fn "));
+        assert_eq!(constants, starts("pub const "));
+        assert_eq!(structs + opaque, starts("pub struct "));
+        assert_eq!(enums + callbacks, starts("pub type "));
+        // Вид события сверяется с двумя перечислениями C, поле — по смещению
+        // и по типу.
+        let events = 6;
+        let total =
+            constants + events + enums + opaque + structs + 2 * fields + callbacks + functions;
+        assert_eq!(checks.c.matches("_Static_assert(").count(), total);
+        assert_eq!(checks.packed.matches("_Static_assert(").count(), structs);
+        // Каждый код события назван в двух перечислениях, остальные — в одном.
+        let codes = SOURCE
+            .lines()
+            .filter(|line| line.starts_with("    pub const "));
+        let codes = codes.filter(|line| line.contains(": i32")).count();
+        assert_eq!(checks.c.matches("case ").count(), codes + events);
+        assert_eq!(checks.rust.matches("assert!(").count(), structs + fields);
+        assert!(checks.c.is_ascii());
+    }
+}
+
+#[test]
+fn a_lost_declaration_changes_the_pinned_counts() {
+    let line = "    pub fn xipc_conn_free(conn: *mut Conn);\n";
+    let source = SOURCE.replace("\r\n", "\n");
+    assert!(source.contains(line));
+    let checks = abi::generate(&source.replace(line, ""), 8).unwrap();
+    let error = abi::check_counts(checks.counts).unwrap_err();
+    assert!(error.contains("functions: 58"), "{error}");
+}
+
+#[test]
+fn signatures_keep_constness_nesting_and_line() {
+    let checks = generate(
+        "#[repr(C)]\npub struct Conn {\n    _private: [u8; 0],\n}\npub type Status = i32;\n\
+         unsafe extern \"C\" {\n    pub fn f(\n        a: *const *mut c_void, // пояснение\n        \
+         b: *mut *const Conn,\n        c: u16,\n    ) -> Status;\n    pub fn g();\n}",
+    );
+    let expected = [
+        "ABI_IS(f, xipc_status(__cdecl*)(void* const*, xipc_conn const**, uint16_t))",
+        "lib.rs:7: f: signature",
+        "ABI_IS(g, void(__cdecl*)(void))",
+    ];
+    for part in expected {
+        assert!(checks.c.contains(part), "{part}\n{}", checks.c);
+    }
+}
+
+#[test]
+fn constants_map_to_c_names() {
+    let checks = generate(
+        "pub type DispatchEventKind = i32;\npub const LIMIT: u32 = 0xFFFF_FFFF;\npub mod status {\n    pub const OK: i32 = 0;\n}\n\
+         pub mod event {\n    pub const CONNECT: i32 = 1;\n}",
+    );
+    for part in [
+        "(XIPC_LIMIT) == 4294967295ll",
+        "(XIPC_OK) == 0ll",
+        "(XIPC_MEV_CONNECT) == 1ll",
+        "(XIPC_DEV_CLIENT_CONNECT) == 1ll",
+        "xipc_dispatch_event_kind code) { switch (code) {\ncase XIPC_DEV_CLIENT_CONNECT:\nreturn 1;",
+    ] {
+        assert!(checks.c.contains(part), "{part}\n{}", checks.c);
+    }
+}
+
+#[test]
+fn layout_follows_the_target_pointer() {
+    let text = "#[repr(C)]\npub struct Outer {\n    pub a: u8,\n    pub b: Inner,\n    pub c: u16,\n}\n\
+                #[repr(C)]\n#[derive(Debug, Clone)]\npub struct Inner {\n    pub p: *mut c_void,\n    \
+                pub n: u8,\n}";
+    for (pointer, size, tail) in [(8, 32, 24), (4, 16, 12)] {
+        let checks = abi::generate(&format!("{text}\n{INCLUDE}"), pointer).unwrap();
+        for part in [
+            format!("size_of::<Outer>() == {size} && align_of::<Outer>() == {pointer}"),
+            format!("offset_of!(Outer, b) == {pointer}"),
+            format!("offset_of!(Outer, c) == {tail}"),
+        ] {
+            assert!(checks.rust.contains(&part), "{part}\n{}", checks.rust);
+        }
+        let packed = format!("sizeof(xipc_outer) == {}", pointer + 4);
+        assert!(checks.packed.contains(&packed), "{}", checks.packed);
+        assert!(
+            checks
+                .c
+                .contains(&format!("offsetof(xipc_outer, c) == {tail}"))
+        );
+    }
+}
+
+#[test]
+fn unknown_forms_are_errors() {
+    // Строка 1 — include!, поэтому объявление начинается со строки 2.
+    refused(
+        "pub static X: i32 = 0;",
+        "src/lib.rs:2: объявление `pub static`",
+    );
+    refused(
+        "pub struct Plain {}",
+        "src/lib.rs:2: объявление `pub struct`",
+    );
+    refused("const X: i32 = 0;", "неизвестное объявление `const`");
+    refused("/* скрыто */", "неожиданный символ");
+    refused(
+        "#[cfg(windows)]\npub struct A {}",
+        "ожидалось `repr`, есть `cfg`",
+    );
+    refused(
+        "#[repr(C, packed)]\npub struct A {}",
+        "ожидалось `)`, есть `,`",
+    );
+    refused("pub use other::*;", "объявление `pub use`");
+    refused("use std::ffi::c_long as c_char;", "ожидалось `{`");
+    refused("pub const X: u64 = 0;", "тип константы `u64`, нужен `u32`");
+    refused(
+        "pub mod status {\n    pub const OK: u32 = 0;\n}",
+        "src/lib.rs:3: тип константы `u32`, нужен `i32`",
+    );
+    refused("pub type NewKind = i32;", "`NewKind` не связано с модулем");
+    refused("pub const X: u32 = 1 + 1;", "неожиданный символ");
+    refused("pub const X: u32 = OTHER;", "не целое число");
+    refused(
+        "pub mod other {\n    pub const X: i32 = 0;\n}",
+        "src/lib.rs:3: модуль `other`",
+    );
+    refused("pub type Status = u32;", "ожидалось `i32`, есть `u32`");
+    refused("pub type u32 = i32;", "не CamelCase");
+    let functions = |body: &str| format!("unsafe extern \"C\" {{\n    {body}\n}}");
+    refused("unsafe extern \"system\" {\n}", "есть `\"system\"`");
+    refused(
+        &functions("#[link_name = \"x\"]"),
+        "src/lib.rs:3: ожидалось `pub`",
+    );
+    refused(
+        &functions("pub fn f(a: usize);"),
+        "тип `usize` здесь не проверяется",
+    );
+    refused(&functions("pub fn f(a: *mut Missing);"), "тип `Missing`");
+    refused(&functions("pub fn f(a: &u32);"), "неожиданный символ");
+    refused(&functions("pub fn f(a: u32, ...);"), "неожиданный символ");
+    refused(
+        &functions("pub fn f(a: [u8; 4]);"),
+        "массив допустим только как поле",
+    );
+    refused(
+        &functions("pub fn f() -> c_void;"),
+        "тип `c_void` здесь не проверяется",
+    );
+    refused(&functions("pub fn f(a: u32)"), "ожидалось `;`");
+    refused("unsafe extern \"C\" {", "неожиданный конец файла");
+    refused(INCLUDE, "ровно один include!");
+}

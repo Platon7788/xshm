@@ -4,6 +4,7 @@ use super::{CancellationToken, Error, Result, Security, Wait};
 use std::ffi::{CString, c_void};
 use std::ptr::NonNull;
 use std::sync::Arc;
+use xipc_sys::status;
 
 #[derive(Debug)]
 struct NamespaceInner(NonNull<xipc_sys::Namespace>);
@@ -145,8 +146,8 @@ impl Beacon {
     pub fn is_raised(&self) -> Result<bool> {
         // SAFETY: Arc удерживает событие; timeout=0 не блокирует и не сбрасывает его.
         match unsafe { xipc_sys::xipc_beacon_wait(self.0.ptr.as_ptr(), 0) } {
-            0 => Ok(true),
-            4 => Ok(false),
+            status::OK => Ok(true),
+            status::TIMEOUT => Ok(false),
             code => {
                 check(code)?;
                 Err(Error::InvalidCoreResult)

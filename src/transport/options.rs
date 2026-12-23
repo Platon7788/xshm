@@ -1,6 +1,7 @@
 //! Конфигурация — только значения и преобразование ABI, не проверка протокола.
 use super::{Error, PrivateNamespace, Result};
 use std::time::Duration;
+use xipc_sys::security;
 
 /// Явная политика ожидания. Конечное значение никогда не становится Infinite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,11 +17,11 @@ impl Wait {
     pub(super) fn milliseconds(self) -> Result<u32> {
         match self {
             Self::Immediate => Ok(0),
-            Self::Infinite => Ok(u32::MAX),
+            Self::Infinite => Ok(xipc_sys::INFINITE),
             Self::For(duration) => {
                 let ms = duration.as_nanos().div_ceil(1_000_000);
                 let ms = u32::try_from(ms).map_err(|_| Error::TimeoutTooLarge)?;
-                if ms == u32::MAX {
+                if ms == xipc_sys::INFINITE {
                     return Err(Error::TimeoutTooLarge);
                 }
                 Ok(ms)
@@ -80,10 +81,10 @@ impl Security {
         };
         Ok(xipc_sys::Security {
             kind: match self {
-                Self::CurrentUser => 0,
-                Self::CurrentUserAllowLow => 1,
-                Self::Everyone => 2,
-                Self::Descriptor(_) => 3,
+                Self::CurrentUser => security::CURRENT_USER,
+                Self::CurrentUserAllowLow => security::CURRENT_USER_ALLOW_LOW,
+                Self::Everyone => security::EVERYONE,
+                Self::Descriptor(_) => security::DESCRIPTOR,
             },
             descriptor,
             descriptor_len,
@@ -140,7 +141,7 @@ impl ConnectBudget {
     pub(super) fn milliseconds(self) -> Result<u32> {
         match self {
             Self::Attempt => Ok(0),
-            Self::Infinite => Ok(u32::MAX),
+            Self::Infinite => Ok(xipc_sys::INFINITE),
             Self::For(duration) if duration.is_zero() => Err(Error::Timeout),
             Self::For(duration) => Wait::For(duration).milliseconds(),
         }

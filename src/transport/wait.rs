@@ -10,6 +10,7 @@ use std::sync::Arc;
 /// индекс. Не более 64 объектов; пустой список возвращает Timeout.
 pub fn wait_any(objects: &[&dyn AsHandle], wait: Wait) -> Result<usize> {
     let timeout = wait.milliseconds()?;
+    // MAXIMUM_WAIT_OBJECTS: предел самой Windows, константы xipc для него нет.
     if objects.len() > 64 {
         return Err(Error::InvalidArgument);
     }
