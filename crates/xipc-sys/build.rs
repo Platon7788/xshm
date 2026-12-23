@@ -231,9 +231,13 @@ fn main() {
             None
         }
     });
+    // ABI у 2.2 тот же, но обещания xshm (коды подключения, выбор слота Multi,
+    // порча кольца при ожидании) выполняет только ядро 2.3.
     assert!(
-        minor.is_some_and(|n| n >= 2),
-        "нужен xipc 2.2+ с объединённым ожиданием активности"
+        minor.is_some_and(|n| n >= 3),
+        "нужен xipc 2.3 или новее, а {} объявляет 2.{}",
+        header.display(),
+        minor.map_or_else(|| "?".into(), |n| n.to_string())
     );
     let probe = out.join("abi-check");
     run(Command::new(&cmake)

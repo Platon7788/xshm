@@ -415,6 +415,27 @@ fn a_changed_header_stops_the_build() {
     }
 }
 
+/// Ядро 2.2 подходит по ABI, но ведёт себя иначе, чем обещает xshm: без
+/// проверки версии сборка прошла бы молча.
+#[test]
+#[ignore = "отдельная сборка cargo, несколько секунд"]
+fn a_core_older_than_the_minimum_stops_the_build() {
+    let mut copy = Copy::new("old-core");
+    let prefix = copy.root.join("sdk");
+    self::copy(&sdk(), &prefix);
+    copy.set("XIPC_SDK_PREFIX", &prefix);
+    let header = prefix.join("include/xipc/types.h");
+    let text = fs::read_to_string(&header).unwrap();
+    let minor = "#define XIPC_VERSION_MINOR ";
+    let current = text.lines().find(|line| line.starts_with(minor)).unwrap();
+    edit(&header, current, &format!("{minor}2"));
+    let (success, text) = copy.build();
+    assert!(
+        !success && text.contains("нужен xipc 2.3 или новее"),
+        "{text}"
+    );
+}
+
 #[test]
 #[ignore = "отдельные сборки cargo, около 40 секунд"]
 fn sdk_build_follows_its_inputs() {
