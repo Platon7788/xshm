@@ -233,7 +233,9 @@ pub struct DispatchOptions {
     pub lobby_timeout: Duration,
     /// Срок подключения клиента к выданному каналу.
     pub channel_connect_timeout: Duration,
-    /// Раскладка канала регистрации.
+    /// Раскладка канала регистрации. `max_message_size` — не меньше 77 байт
+    /// от клиента к серверу (`c2s`) и 76 обратно (`s2c`): самые длинные запрос
+    /// и ответ. Иначе запуск вернёт `Error::InvalidConfig`.
     pub lobby_layout: Layout,
     /// Параметры выделенных каналов, безопасность всех объектов и namespace.
     pub channel: ChannelConfig,
