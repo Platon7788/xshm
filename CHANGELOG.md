@@ -123,6 +123,13 @@ MSVC-целями. Потребители с path-зависимостью и to
   подключения; раньше приходило `Disconnected(Unknown)`. `Disconnected` теперь
   означает только остановку сервера во время рукопожатия. В C API то же:
   `xipc_multi_client_connect` возвращает `NOT_FOUND` вместо `NOT_CONNECTED`.
+- `Client::connect_multi` пропускает любой непригодный слот, а не считает его
+  концом списка: чужой объект с именем слота или разовый сбой ядра больше не
+  закрывают доступ к следующим слотам. Когда непригодны все, приходит причина
+  первого (`ObjectTypeMismatch`, `VersionMismatch`, `NotReady`, `Corrupted`), как
+  у `Client::connect`, а сбой ядра — `KernelCall`; раньше были `NotFound` или
+  `NoFreeSlot`. `NotFound` остаётся, когда слота 0 нет или канал слота ещё
+  создаётся. То же в C API.
 - `retry_delay` равный нулю в `ClientConnectOptions` и `MultiClientOptions`
   отвергается: `InvalidConfig`. Раньше клиент мог повторять попытки без паузы,
   занимая процессор целиком.

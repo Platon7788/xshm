@@ -16,7 +16,7 @@ use std::time::Duration;
 use xshm::{
     CancellationToken, ChannelConfig, Client, ClientConnectOptions, ClientEvent, ClientWorker,
     ConnectBudget, DisconnectReason, DispatchClientOptions, DispatchEvent, DispatchOptions,
-    DispatchServer, Error, QueueLimits, Security, Server, Wait,
+    DispatchServer, Error, MultiClientOptions, QueueLimits, Security, Server, Wait,
 };
 
 fn name() -> String {
@@ -39,6 +39,42 @@ fn options() -> DispatchOptions {
 fn connect_dispatch(lobby: &str) -> xshm::Result<Client> {
     Client::connect_dispatch(lobby, 1, "", DispatchClientOptions::default(), None)
         .map(|connected| connected.0)
+}
+
+/// Слот чужой версии: причина видна как есть, а исправный слот за ним доступен.
+#[test]
+fn multi_client_passes_over_an_unusable_slot() {
+    let _deadline = Deadline::start();
+    let base = name();
+    let connect = || {
+        let options = MultiClientOptions::default();
+        Client::connect_multi(&base, options, ConnectBudget::Attempt, None)
+    };
+    let _first = Server::bind(&format!("{base}_0"), ChannelConfig::default()).unwrap();
+    let segment = Segment::open(&format!("{base}_0"));
+    segment.verify(&ChannelConfig::default().layout);
+    segment
+        .word(Segment::VERSION)
+        .store(0x0003_0000, Ordering::Release);
+    let refused = connect().map(drop);
+    assert!(
+        matches!(refused, Err(Error::VersionMismatch)),
+        "{refused:?}"
+    );
+
+    let mut second = Server::bind(&format!("{base}_1"), ChannelConfig::default()).unwrap();
+    std::thread::scope(|scope| {
+        // Сессия живёт до ухода клиента: иначе конец мог бы опередить подключение.
+        let served = scope.spawn(move || {
+            let mut session = second.accept(finite(), None).unwrap();
+            session.wait_readable(finite(), None)
+        });
+        let (client, slot) = connect().unwrap();
+        assert_eq!(slot, 1);
+        drop(client);
+        let ended = served.join().unwrap();
+        assert!(matches!(ended, Err(Error::Disconnected(_))), "{ended:?}");
+    });
 }
 
 const ROLE: &str = "XSHM_FAILURES_TEST_ROLE";

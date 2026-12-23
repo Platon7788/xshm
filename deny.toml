@@ -1,0 +1,20 @@
+# Политика зависимостей: cargo deny --locked check
+[graph]
+targets = ["x86_64-pc-windows-msvc", "i686-pc-windows-msvc"]
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "Unicode-3.0"]
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+# Путь к xipc-sys внутри workspace — не «любая версия» из реестра.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -109,6 +109,7 @@ on both targets: it breaks copies of the crate and headers
 and expects the build to fail.
 `cargo test --test panic_abort -- --ignored` builds a separate consumer crate
 with `panic=abort` and checks that a callback panic ends its process.
+`cargo deny check` applies the dependency policy of `deny.toml`.
 The `interop_peer` example is used by xhook's six native interop suites;
 its stable scenario names are a test CLI, not compatibility aliases in xshm.
 
