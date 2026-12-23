@@ -50,7 +50,8 @@ xshm = { path = "../xshm" }
 - `Server::bind` + `accept` produce an exclusively borrowed `Session`.
   Drop the session before accepting again; dropping it disconnects the peer.
 - `Client::connect`, `connect_when_available`, `connect_multi` and
-  `connect_dispatch` are synchronous, cancellable C operations.
+  `connect_dispatch` are synchronous, cancellable C operations. Without a
+  server each of them returns `NotFound`.
 - `MultiServer` / `DispatchServer` run event loops on their owning thread.
   Typed `MultiPeer` / `DispatchPeer` reject stale or foreign sessions.
 - `DispatchWorker` and `ClientWorker` own background threads. Their senders
@@ -65,11 +66,13 @@ xshm = { path = "../xshm" }
 - `Security`, `PrivateNamespace`, `Beacon`, `ProcessExit`, `wait_any` and
   one-shot `CancellationToken` own their kernel resources through C.
 - Workers inherit the creator's thread startup hook. `stop` joins the worker;
-  callbacks cannot synchronously wait for their own worker.
+  callbacks cannot synchronously wait for their own worker. Never stop or drop
+  a worker from `DllMain`: the loader lock makes that join wait forever.
 
 Stopping cancels pending commands. A completed send means publication to the
 ring, not peer consumption. Dropping a completion or timing out its wait does
-not cancel the command. Applications must choose their shutdown/drain policy.
+not cancel the command; `result_timeout` keeps the completion, so the wait can
+be repeated. Applications must choose their shutdown/drain policy.
 Panic containment applies to `panic=unwind`; `panic=abort` terminates normally
 according to the application's panic policy.
 
@@ -104,6 +107,8 @@ After changing xipc-sys, its build script or the C headers, also run
 `cargo test -p xipc-sys --test build_script -- --ignored` with `XIPC_SOURCE_DIR`
 on both targets: it breaks copies of the crate and headers
 and expects the build to fail.
+`cargo test --test panic_abort -- --ignored` builds a separate consumer crate
+with `panic=abort` and checks that a callback panic ends its process.
 The `interop_peer` example is used by xhook's six native interop suites;
 its stable scenario names are a test CLI, not compatibility aliases in xshm.
 

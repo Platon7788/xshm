@@ -1,7 +1,10 @@
 //! Очередь команд и stop/join проверяются с настоящим C-диспетчером.
+#[path = "common/bomb.rs"]
+mod bomb;
 mod common;
+use bomb::{Bomb, without_panic};
 use common::Deadline;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use xshm::{
@@ -144,6 +147,8 @@ fn worker_drop_waits_for_running_callback_and_closes_external_sender() {
     let (connected_tx, connected_rx) = mpsc::channel();
     let (entered_tx, entered_rx) = mpsc::channel();
     let (resume_tx, resume_rx) = mpsc::channel();
+    let returned = Arc::new(AtomicBool::new(false));
+    let at_return = returned.clone();
     let worker = DispatchWorker::start(
         &lobby,
         options(),
@@ -153,6 +158,7 @@ fn worker_drop_waits_for_running_callback_and_closes_external_sender() {
             DispatchEvent::Message { .. } => {
                 entered_tx.send(()).unwrap();
                 resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                at_return.store(true, Ordering::Release);
             }
             _ => {}
         },
@@ -163,18 +169,19 @@ fn worker_drop_waits_for_running_callback_and_closes_external_sender() {
     let sender = worker.sender();
     client.try_send(b"block").unwrap();
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    let (drop_tx, drop_rx) = mpsc::channel();
     let dropping = std::thread::spawn(move || {
         drop(worker);
-        drop_tx.send(()).unwrap();
+        returned.load(Ordering::Acquire)
     });
-    assert!(matches!(
-        drop_rx.recv_timeout(Duration::from_millis(50)),
-        Err(mpsc::RecvTimeoutError::Timeout)
-    ));
+    // Drop уже запросил остановку, а callback ещё не отпущен.
+    while !matches!(
+        sender.submit_try_send(&peer, b"probe"),
+        Err(Error::WorkerStopped)
+    ) {
+        std::thread::yield_now();
+    }
     resume_tx.send(()).unwrap();
-    drop_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    dropping.join().unwrap();
+    assert!(dropping.join().unwrap(), "Drop вернулся раньше callback");
     assert!(matches!(
         sender.submit_try_send(&peer, b"late"),
         Err(Error::WorkerStopped)
@@ -434,6 +441,90 @@ fn stop_requested_in_a_callback_ends_the_batch_of_waiting_frames() {
 }
 
 #[test]
+fn stop_requested_after_a_reply_in_the_same_callback_cancels_the_reply() {
+    let _deadline = Deadline::start();
+    let lobby = name();
+    let (reply_tx, reply_rx) = mpsc::channel();
+    let mut worker = DispatchWorker::start(
+        &lobby,
+        options(),
+        QueueLimits::default(),
+        move |sender, event| {
+            if let DispatchEvent::Message { peer, data, .. } = event {
+                reply_tx
+                    .send(sender.submit_try_send(&peer, data).unwrap())
+                    .unwrap();
+                sender.request_stop().unwrap();
+            }
+        },
+    )
+    .unwrap();
+    let mut client = connect(&lobby).unwrap();
+    client.try_send(b"echo").unwrap();
+    let reply = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(matches!(reply.wait(), Err(Error::WorkerStopped)));
+    worker.stop().unwrap();
+}
+
+#[test]
+fn stop_cancels_commands_the_worker_has_already_taken() {
+    let _deadline = Deadline::start();
+    let lobby = name();
+    let (connected_tx, connected_rx) = mpsc::channel();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let frames = Arc::new(AtomicU32::new(0));
+    let counter = frames.clone();
+    let mut worker = DispatchWorker::start(
+        &lobby,
+        options(),
+        QueueLimits::default(),
+        move |sender, event| match event {
+            DispatchEvent::Connected { peer, .. } => connected_tx.send(peer).unwrap(),
+            DispatchEvent::Message { .. } => {
+                let frame = counter.fetch_add(1, Ordering::Relaxed) + 1;
+                if frame == 1 {
+                    entered_tx.send(()).unwrap();
+                    resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                // Первый кадр второй пачки: часть команд исполнена.
+                if frame == 33 {
+                    sender.request_stop().unwrap();
+                    entered_tx.send(()).unwrap();
+                }
+            }
+            _ => {}
+        },
+    )
+    .unwrap();
+    let sender = worker.sender();
+    let mut client = connect(&lobby).unwrap();
+    let peer = connected_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    client.try_send(b"hold").unwrap();
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    for _ in 0..40 {
+        client.try_send(b"data").unwrap();
+    }
+    let mut completions: Vec<_> = (0..64)
+        .map(|_| sender.submit_overwriting(&peer, b"push").unwrap())
+        .collect();
+    resume_tx.send(()).unwrap();
+    for completion in completions.drain(..32) {
+        completion.wait().unwrap();
+    }
+    // Остановку запрашивает обработчик: иначе число кадров зависело бы от того,
+    // кто успел раньше.
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    worker.stop().unwrap();
+    for completion in completions {
+        assert!(matches!(completion.wait(), Err(Error::WorkerStopped)));
+    }
+    // Забранные команды не дают worker уснуть, но и не мешают увидеть stop:
+    // из ждавших в кольце кадров после запроса не доставлен ни один.
+    assert_eq!(frames.load(Ordering::Relaxed), 33);
+}
+
+#[test]
 fn replies_from_the_callback_do_not_pile_up_while_frames_are_waiting() {
     let _deadline = Deadline::start();
     let lobby = name();
@@ -523,4 +614,125 @@ fn worker_reports_transport_full_without_losing_the_previous_frame() {
     assert_eq!(client.receive_into(&mut bytes).unwrap(), 4);
     assert_eq!(&bytes, b"next");
     worker.stop().unwrap();
+}
+
+#[test]
+#[cfg(panic = "unwind")]
+fn a_panic_payload_that_panics_in_drop_does_not_escape_the_owner() {
+    let _deadline = Deadline::start();
+    let lobby = name();
+    let start = || {
+        DispatchWorker::start(&lobby, options(), QueueLimits::default(), |_, event| {
+            if matches!(event, DispatchEvent::Connected { .. }) {
+                std::panic::panic_any(Bomb(2));
+            }
+        })
+    };
+    let mut worker = start().unwrap();
+    let mut client = connect(&lobby).unwrap();
+    assert!(matches!(
+        client.wait_readable(finite(), None),
+        Err(Error::Disconnected(_))
+    ));
+    for _ in 0..2 {
+        assert!(
+            matches!(without_panic(|| worker.stop()), Err(Error::WorkerFailed(error)) if matches!(error.as_ref(), Error::WorkerPanicked))
+        );
+    }
+    drop(client);
+    // Паника до старта worker: ту же нагрузку получает start.
+    xshm::set_thread_start_hook(Some(|| std::panic::panic_any(Bomb(2))));
+    let result = without_panic(start);
+    xshm::set_thread_start_hook(None);
+    assert!(matches!(result, Err(Error::WorkerPanicked)));
+}
+
+/// Остановка, когда отправители не прекращают ставить команды двум клиентам, а
+/// те — присылать кадры. Подтверждённое доставлено, исход есть у каждой команды.
+#[test]
+fn stop_under_load_leaves_no_command_without_an_outcome() {
+    let _deadline = Deadline::start();
+    let lobby = name();
+    let (peer_tx, peers) = mpsc::channel();
+    let (busy_tx, busy) = mpsc::channel();
+    let mut frames = 0;
+    let mut opts = options();
+    opts.max_clients = 2;
+    let limits = QueueLimits {
+        commands: 64,
+        bytes: 4096,
+    };
+    let mut worker = DispatchWorker::start(&lobby, opts, limits, move |_, event| match event {
+        DispatchEvent::Connected { peer, .. } => peer_tx.send(peer).unwrap(),
+        DispatchEvent::Message { .. } => {
+            frames += 1;
+            if frames == 200 {
+                busy_tx.send(()).unwrap();
+            }
+        }
+        _ => {}
+    })
+    .unwrap();
+    let clients = [(); 2].map(|()| {
+        let client = connect(&lobby).unwrap();
+        (client, peers.recv_timeout(Duration::from_secs(5)).unwrap())
+    });
+    std::thread::scope(|scope| {
+        let mut sessions = Vec::new();
+        let (served_tx, served) = mpsc::channel();
+        for (mut client, peer) in clients {
+            let served_tx = served_tx.clone();
+            let reading = scope.spawn(move || {
+                let mut bytes = vec![0; 65535];
+                let mut received = 0;
+                loop {
+                    match client.try_send(b"load") {
+                        Ok(()) | Err(Error::Full | Error::Disconnected(_)) => {}
+                        Err(error) => panic!("{error:?}"),
+                    }
+                    match client.receive_into(&mut bytes) {
+                        Ok(_) => {
+                            received += 1;
+                            if received == 50 {
+                                served_tx.send(()).unwrap();
+                            }
+                        }
+                        Err(Error::Empty) => std::thread::yield_now(),
+                        Err(Error::Disconnected(_)) => break received,
+                        Err(error) => panic!("{error:?}"),
+                    }
+                }
+            });
+            let senders = [(); 2].map(|()| {
+                let (sender, peer) = (worker.sender(), peer.clone());
+                scope.spawn(move || {
+                    let mut accepted = Vec::new();
+                    loop {
+                        match sender.submit_try_send(&peer, b"data") {
+                            Ok(completion) => accepted.push(completion),
+                            Err(Error::Full) => std::thread::yield_now(),
+                            Err(Error::WorkerStopped) => break accepted,
+                            Err(error) => panic!("{error:?}"),
+                        }
+                    }
+                })
+            });
+            sessions.push((reading, senders));
+        }
+        for event in [&busy, &served, &served] {
+            event.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        worker.stop().unwrap();
+        for (reading, senders) in sessions {
+            let mut delivered = 0;
+            for completion in senders.into_iter().flat_map(|s| s.join().unwrap()) {
+                match completion.result_timeout(Duration::ZERO) {
+                    Ok(Some(())) => delivered += 1,
+                    Err(Error::WorkerStopped | Error::Full) => {}
+                    other => panic!("после stop исход известен: {other:?}"),
+                }
+            }
+            assert_eq!(reading.join().unwrap(), delivered);
+        }
+    });
 }

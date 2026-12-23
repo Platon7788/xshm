@@ -1,7 +1,8 @@
 //! Фоновое обслуживание уже подключённого C-клиента одним владельцем.
 use super::client_queue::{ClientCommand, CloseClientQueue, SendMode};
-use super::worker::{BATCH, Sleep};
+use super::worker::{BATCH, Sleep, join};
 use super::{Client, ClientSender, DisconnectReason, Error, Layout, QueueLimits, Result, Wait};
+use std::collections::VecDeque;
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 
@@ -16,7 +17,9 @@ pub enum ClientEvent<'buffer> {
     },
     /// Копия сообщения, полученная C recv.
     Message { data: &'buffer [u8] },
-    /// Команда завершена, в локальной очереди освобождён её объём.
+    /// Команда завершена, в локальной очереди освобождён её объём. Отправитель,
+    /// отметивший ожидание до вызова submit и получивший Full, либо виден
+    /// обработчику этого события, либо Full не получает: пробуждение не теряется.
     QueueAvailable,
     /// После отказа Full у submit_try_send появилось место для `payload_len`
     /// байт: наибольшей из отказанных длин. Событие одно на все отказы до него и
@@ -38,6 +41,10 @@ pub enum ClientEvent<'buffer> {
 /// Drop/stop из другого потока ждут callbacks; self-join из callback отвергается.
 /// Команды и входящие кадры делят поток пачками до 32, stop проверяется перед
 /// каждым шагом.
+///
+/// Не вызывайте stop и не освобождайте worker в `DllMain` и в деструкторах
+/// статических объектов DLL. Там удерживается блокировка загрузчика, без
+/// которой поток worker не завершится: ожидание не кончится никогда.
 #[derive(Debug)]
 pub struct ClientWorker {
     sender: ClientSender,
@@ -69,6 +76,7 @@ impl ClientWorker {
                         return Ok(());
                     }
                 };
+                let mut taken = VecDeque::new();
                 let _close = CloseClientQueue(sender.clone());
                 if ready.send(Ok(sender.clone())).is_err() {
                     return Ok(());
@@ -80,6 +88,7 @@ impl ClientWorker {
                     &sender,
                     layout.s2c.max_message_size as usize,
                     &mut pending,
+                    &mut taken,
                     &mut handler,
                 )
                 .map_err(Arc::new);
@@ -94,7 +103,7 @@ impl ClientWorker {
                         }),
                     );
                 }
-                sender.close();
+                sender.close(taken);
                 drop(client);
                 match result {
                     Ok(DisconnectReason::Local) => Ok(()),
@@ -117,11 +126,11 @@ impl ClientWorker {
         let sender = match receiver.recv() {
             Ok(Ok(sender)) => sender,
             Ok(Err(error)) => {
-                thread.join().map_err(|_| Error::WorkerPanicked)??;
+                join(thread)?;
                 return Err(error);
             }
             Err(_) => {
-                thread.join().map_err(|_| Error::WorkerPanicked)??;
+                join(thread)?;
                 return Err(Error::WorkerStopped);
             }
         };
@@ -137,6 +146,11 @@ impl ClientWorker {
     }
     /// Остановить, дождаться worker и вернуть сохранённый исход завершения.
     /// При вызове на самом worker запрашивает stop и возвращает WouldDeadlock.
+    ///
+    /// Если разбудить поток не удалось (например, [`Error::KernelCall`]), stop
+    /// возвращает ошибку, не дожидаясь его. Остановка при этом уже запрошена,
+    /// поток остаётся у владельца, и stop можно повторить. Drop повторить
+    /// нельзя: при таком отказе он не ждёт, и callbacks возможны после него.
     pub fn stop(&mut self) -> Result<()> {
         if let Some(thread) = &self.thread {
             if thread.thread().id() == thread::current().id() {
@@ -145,17 +159,13 @@ impl ClientWorker {
             }
             self.sender.request_stop()?;
         }
-        if let Some(thread) = self.thread.take() {
-            let result = match thread.join() {
-                Ok(result) => result,
-                Err(_) => Err(Error::WorkerPanicked),
-            };
-            if let Err(error) = result {
-                self.failure = Some(match error {
-                    Error::WorkerFailed(error) => error,
-                    error => Arc::new(error),
-                });
-            }
+        if let Some(thread) = self.thread.take()
+            && let Err(error) = join(thread)
+        {
+            self.failure = Some(match error {
+                Error::WorkerFailed(error) => error,
+                error => Arc::new(error),
+            });
         }
         match &self.failure {
             Some(error) => Err(Error::WorkerFailed(error.clone())),
@@ -173,13 +183,15 @@ impl Drop for ClientWorker {
     }
 }
 
-/// Цикл одной сессии. При выходе в `pending` остаётся неисполненная команда:
-/// её завершает вызывающий, зная исход.
+/// Цикл одной сессии. При выходе в `pending` остаётся команда, на которой он
+/// прервался, в `taken` — забранные, но не начатые: их завершает вызывающий,
+/// зная исход.
 fn service<F>(
     client: &mut Client,
     sender: &ClientSender,
     capacity: usize,
     pending: &mut Option<ClientCommand>,
+    taken: &mut VecDeque<ClientCommand>,
     handler: &mut F,
 ) -> Result<DisconnectReason>
 where
@@ -191,16 +203,16 @@ where
     let mut space_interest: Option<usize> = None;
     loop {
         for _ in 0..BATCH {
-            // Под lock только наблюдаем очередь и stop. Ни C-соединение,
-            // ни callback под этим lock не вызываются.
-            match sender.next(pending.is_none() && !closing) {
-                Ok(Some(command)) => *pending = Some(command),
-                Ok(None) => {}
-                Err(Error::WorkerStopped) => return Ok(DisconnectReason::Local),
-                Err(error) => return Err(error),
+            if sender.stop_requested() {
+                return Ok(DisconnectReason::Local);
             }
-            let Some(command) = pending.take() else {
-                break;
+            let command = match pending.take() {
+                Some(command) => command,
+                None if closing => break,
+                None => match sender.next(taken) {
+                    Some(command) => command,
+                    None => break,
+                },
             };
             // Вытеснение не доказывает, что место было: ожидающим Writable
             // оно ничего не даёт.
@@ -273,10 +285,12 @@ where
         }
         let wait = match sender.park(if !drained {
             Sleep::Awake
-        } else if pending.is_none() && !closing {
+        } else if pending.is_some() || closing {
+            Sleep::Blocked
+        } else if taken.is_empty() {
             Sleep::Idle
         } else {
-            Sleep::Blocked
+            Sleep::Awake
         }) {
             Ok(wait) => wait,
             Err(Error::WorkerStopped) => return Ok(DisconnectReason::Local),
@@ -307,5 +321,87 @@ where
             Err(Error::Disconnected(reason)) => return Ok(reason),
             Err(error) => return Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::worker::tests::LOST;
+    use super::super::{ChannelConfig, Server};
+    use super::*;
+
+    /// Worker ждёт места для Lossless: новые команды его не будят, иначе он
+    /// крутился бы, не имея права их исполнить.
+    #[test]
+    fn commands_behind_a_waiting_lossless_do_not_wake_the_worker() {
+        let name = format!("xshm_blocked_client_{}", std::process::id());
+        let mut config = ChannelConfig::default();
+        config.layout.c2s.max_messages = 1;
+        let mut server = Server::bind(&name, config).unwrap();
+        let connecting =
+            thread::spawn(move || Client::connect(&name, Wait::For(LOST), None).unwrap());
+        let mut session = server.accept(Wait::For(LOST), None).unwrap();
+        let mut client = connecting.join().unwrap();
+        client.try_send(b"0").unwrap();
+        let mut worker = ClientWorker::spawn(client, QueueLimits::default(), |_, _| {}).unwrap();
+        let sender = worker.sender();
+        let mut completions = vec![sender.submit_lossless(b"1").unwrap()];
+        // submit разбудил worker, поэтому сон после него — уже с этой командой.
+        let started = std::time::Instant::now();
+        while !sender.asleep() {
+            assert!(started.elapsed() < LOST, "worker не засыпает");
+            thread::yield_now();
+        }
+        for data in [b"2", b"3"] {
+            completions.push(sender.submit_lossless(data).unwrap());
+            assert!(
+                sender.asleep(),
+                "worker разбужен командой, которой нет места"
+            );
+        }
+        for expected in b"0123" {
+            let mut byte = [0];
+            session.wait_readable(Wait::For(LOST), None).unwrap();
+            session.receive_into(&mut byte).unwrap();
+            assert_eq!(byte[0], *expected);
+        }
+        for completion in completions {
+            completion.wait_timeout(LOST).unwrap();
+        }
+        worker.stop().unwrap();
+    }
+
+    #[test]
+    fn stop_can_be_repeated_after_a_failed_wake() {
+        let name = format!("xshm_stop_client_{}", std::process::id());
+        let mut server = Server::bind(&name, ChannelConfig::default()).unwrap();
+        let connecting =
+            thread::spawn(move || Client::connect(&name, Wait::For(LOST), None).unwrap());
+        let mut session = server.accept(Wait::For(LOST), None).unwrap();
+        let client = connecting.join().unwrap();
+        let mut worker = ClientWorker::spawn(client, QueueLimits::default(), |_, _| {}).unwrap();
+        let sender = worker.sender();
+        // Новая очередь тоже считается спящей. После исполненной команды сон
+        // означает, что поток дошёл до ожидания и сам stop уже не увидит.
+        let completion = sender.submit_try_send(b"x").unwrap();
+        completion.wait_timeout(LOST).unwrap();
+        sender.fail_wake(true);
+        let started = std::time::Instant::now();
+        while !sender.asleep() {
+            assert!(started.elapsed() < LOST, "worker не засыпает");
+            thread::yield_now();
+        }
+        for _ in 0..2 {
+            assert!(matches!(worker.stop(), Err(Error::KernelCall)));
+            assert!(worker.is_stopped() && worker.thread.is_some());
+        }
+        sender.fail_wake(false);
+        worker.stop().unwrap();
+        assert!(worker.thread.is_none());
+        assert_eq!(session.receive_into(&mut [0]).unwrap(), 1);
+        assert!(matches!(
+            session.wait_readable(Wait::For(LOST), None),
+            Err(Error::Disconnected(_))
+        ));
     }
 }

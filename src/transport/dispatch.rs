@@ -3,6 +3,7 @@ use super::error::check;
 use super::{DisconnectReason, DispatchOptions, Error, PrivateNamespace, Result, Wait};
 use std::collections::BTreeMap;
 use std::ffi::{CString, c_void};
+use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
@@ -72,7 +73,9 @@ impl DispatchWake {
 /// Конкретная сессия конкретного сервера, включая защиту от повторного client_id.
 #[derive(Debug, Clone)]
 pub struct DispatchPeer {
-    owner: Arc<WakeState>,
+    /// Адрес отличает сервер от других. Не WakeState: из-за Mutex внутри clippy
+    /// предостерегал бы от peer как ключа HashMap.
+    owner: Arc<()>,
     id: u32,
     generation: u64,
 }
@@ -90,6 +93,14 @@ impl PartialEq for DispatchPeer {
     }
 }
 impl Eq for DispatchPeer {}
+impl Hash for DispatchPeer {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Те же поля, что в eq.
+        Arc::as_ptr(&self.owner).hash(state);
+        self.id.hash(state);
+        self.generation.hash(state);
+    }
+}
 
 /// Событие с принадлежащей Rust регистрацией и данными в буфере вызывающего.
 #[derive(Debug)]
@@ -117,7 +128,16 @@ pub enum DispatchEvent<'buffer> {
     },
     /// Получен межпоточный сигнал.
     Wake,
-    /// Ошибка лобби/порта (None) либо конкретного client_id; цикл C продолжает работу.
+    /// Сбой, после которого сервер продолжает работу; отвечать на него не нужно.
+    ///
+    /// `client_id: None` — лобби или порт: клиент не прислал запрос вовремя
+    /// (Timeout), умер, прислал неверный запрос, не получил места
+    /// (NoFreeSlot) либо отказал вызов ядра. Следующие клиенты обслуживаются.
+    ///
+    /// `Some` с HandshakeFailed: к выданному каналу пришёл не тот процесс.
+    /// Канал закрыт; этот client_id не был в Connected и не будет в
+    /// Disconnected. `Some` с другой ошибкой: ожидание канала не взведено, ядро
+    /// повторит через 100 мс, сессия продолжается.
     Fault {
         client_id: Option<u32>,
         error: Error,
@@ -189,6 +209,7 @@ unsafe extern "C" fn admit(ctx: *mut c_void, reg: *const xipc_sys::Registration)
 pub struct DispatchServer {
     ptr: NonNull<xipc_sys::Dispatch>,
     wake: Arc<WakeState>,
+    identity: Arc<()>,
     active: BTreeMap<u32, ActiveSession>,
     generation: u64,
     // Сырой владелец, а не Box: тот же указатель хранит C, и доступ через Box
@@ -208,7 +229,8 @@ impl DispatchServer {
         Self::bind_inner(lobby, options, None)
     }
     /// Admission вызывается потоком-владельцем до создания канала. При panic=unwind
-    /// паника становится AdmissionPanicked; обработчик больше не вызывается.
+    /// паника становится AdmissionPanicked: этот и каждый следующий `next_event`
+    /// возвращают её, обработчик больше не вызывается, сервер остаётся закрыть.
     /// При panic=abort процесс завершается по политике сборки, перехват невозможен.
     pub fn bind_with_admission<F>(
         lobby: &str,
@@ -251,6 +273,7 @@ impl DispatchServer {
         let server = Self {
             ptr,
             wake: Arc::new(WakeState(Mutex::new(Some(ptr)))),
+            identity: Arc::new(()),
             active: BTreeMap::new(),
             generation: 0,
             admission: callback.map(|callback| {
@@ -359,7 +382,7 @@ impl DispatchServer {
                     .ok_or(Error::InvalidCoreResult)?;
                 let registration = active.registration.clone();
                 let peer = DispatchPeer {
-                    owner: self.wake.clone(),
+                    owner: self.identity.clone(),
                     id: raw.client_id,
                     generation: active.generation,
                 };
@@ -387,7 +410,7 @@ impl DispatchServer {
         }
     }
     fn validate_peer(&self, peer: &DispatchPeer) -> Result<u32> {
-        if Arc::ptr_eq(&self.wake, &peer.owner)
+        if Arc::ptr_eq(&self.identity, &peer.owner)
             && self
                 .active
                 .get(&peer.id)

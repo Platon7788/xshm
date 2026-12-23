@@ -2,8 +2,9 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use xshm::{
-    Beacon, CancellationToken, ChannelConfig, Client, ConnectBudget, Error, MultiClientOptions,
-    MultiEvent, MultiOptions, MultiServer, PrivateNamespace, Security, Server, Wait,
+    Beacon, CancellationToken, ChannelConfig, Client, ClientConnectOptions, ConnectBudget,
+    DispatchClientOptions, Error, MultiClientOptions, MultiEvent, MultiOptions, MultiServer,
+    PrivateNamespace, Security, Server, Wait,
 };
 
 fn name() -> String {
@@ -336,4 +337,148 @@ fn multi_rejects_invalid_budgets_and_can_cancel_discovery() {
         ),
         Err(Error::Cancelled)
     ));
+}
+
+#[test]
+fn accept_replaces_a_session_leaked_with_mem_forget() {
+    let name = name();
+    let mut server = Server::bind(&name, ChannelConfig::default()).unwrap();
+    let connect = || {
+        let name = name.clone();
+        std::thread::spawn(move || Client::connect(&name, finite(), None).unwrap())
+    };
+    let connecting = connect();
+    std::mem::forget(server.accept(finite(), None).unwrap());
+    let mut leaked = connecting.join().unwrap();
+    // Прежнюю сессию accept завершает, даже если нового клиента нет.
+    assert!(matches!(
+        server.accept(Wait::Immediate, None),
+        Err(Error::Timeout)
+    ));
+    assert!(matches!(
+        leaked.wait_readable(finite(), None),
+        Err(Error::Disconnected(_))
+    ));
+    drop(leaked);
+    let connecting = connect();
+    let mut session = server.accept(finite(), None).unwrap();
+    let mut client = connecting.join().unwrap();
+    client.try_send(b"next").unwrap();
+    let mut bytes = [0; 4];
+    session.wait_readable(finite(), None).unwrap();
+    assert_eq!(session.receive_into(&mut bytes).unwrap(), 4);
+}
+
+#[test]
+fn every_kind_of_connection_reports_a_missing_server_the_same_way() {
+    let budgets = [
+        ConnectBudget::Attempt,
+        ConnectBudget::For(Duration::from_millis(30)),
+    ];
+    let mut results = vec![
+        (
+            "connect",
+            Client::connect(&name(), finite(), None).map(drop),
+        ),
+        (
+            "connect_dispatch",
+            Client::connect_dispatch(&name(), 1, "", DispatchClientOptions::default(), None)
+                .map(drop),
+        ),
+    ];
+    for budget in budgets {
+        results.push((
+            "connect_when_available",
+            Client::connect_when_available(&name(), ClientConnectOptions::default(), budget, None)
+                .map(drop),
+        ));
+        results.push((
+            "connect_multi",
+            Client::connect_multi(&name(), MultiClientOptions::default(), budget, None).map(drop),
+        ));
+    }
+    for (kind, result) in results {
+        assert!(matches!(result, Err(Error::NotFound)), "{kind}: {result:?}");
+    }
+}
+
+#[test]
+fn zero_retry_delay_is_rejected() {
+    let single = ClientConnectOptions {
+        retry_delay: Duration::ZERO,
+        ..ClientConnectOptions::default()
+    };
+    let result = Client::connect_when_available(&name(), single, ConnectBudget::Attempt, None);
+    assert!(matches!(result, Err(Error::InvalidConfig)), "{result:?}");
+    let multi = MultiClientOptions {
+        retry_delay: Duration::ZERO,
+        ..MultiClientOptions::default()
+    };
+    let result = Client::connect_multi(&name(), multi, ConnectBudget::Attempt, None);
+    assert!(matches!(result, Err(Error::InvalidConfig)), "{result:?}");
+    // Меньше миллисекунды — ещё не ноль: срок округляется вверх.
+    let options = MultiClientOptions {
+        retry_delay: Duration::from_nanos(1),
+        ..MultiClientOptions::default()
+    };
+    let result = Client::connect_multi(&name(), options, ConnectBudget::Attempt, None);
+    assert!(matches!(result, Err(Error::NotFound)), "{result:?}");
+}
+
+#[test]
+fn multi_peers_work_as_keys_of_a_map() {
+    use std::collections::HashSet;
+    let base = name();
+    let mut server = MultiServer::bind(&base, 2, MultiOptions::default()).unwrap();
+    let mut buffer = vec![0; 65535];
+    let mut peers = HashSet::new();
+    let mut clients = Vec::new();
+    for _ in 0..2 {
+        let base = base.clone();
+        let budget = ConnectBudget::For(Duration::from_secs(5));
+        let connecting = std::thread::spawn(move || {
+            Client::connect_multi(&base, MultiClientOptions::default(), budget, None).unwrap()
+        });
+        let peer = match server.next_event(&mut buffer, finite()).unwrap() {
+            MultiEvent::Connected(peer) => peer,
+            event => panic!("ожидался Connect: {event:?}"),
+        };
+        clients.push(connecting.join().unwrap());
+        assert!(peers.insert(peer.clone()));
+        assert!(!peers.insert(peer.clone()), "равные ключи — один хэш");
+        assert!(peers.contains(&peer));
+    }
+    assert_eq!(peers.len(), 2);
+}
+
+#[test]
+fn a_multi_peer_does_not_address_the_same_slot_of_another_server() {
+    let serve = || {
+        let base = name();
+        let mut server = MultiServer::bind(&base, 1, MultiOptions::default()).unwrap();
+        let budget = ConnectBudget::For(Duration::from_secs(5));
+        let connecting = std::thread::spawn(move || {
+            Client::connect_multi(&base, MultiClientOptions::default(), budget, None).unwrap()
+        });
+        let mut buffer = vec![0; 65535];
+        let peer = match server.next_event(&mut buffer, finite()).unwrap() {
+            MultiEvent::Connected(peer) => peer,
+            event => panic!("ожидался Connect: {event:?}"),
+        };
+        (server, peer, connecting.join().unwrap().0)
+    };
+    let (mut server, own, mut client) = serve();
+    let (_other_server, foreign, _other_client) = serve();
+    assert_eq!(own.slot(), foreign.slot());
+    assert_ne!(own, foreign);
+    for result in [
+        server.try_send(&foreign, b"foreign"),
+        server.send_overwriting(&foreign, b"foreign"),
+        server.disconnect(&foreign),
+    ] {
+        assert!(matches!(result, Err(Error::Disconnected(_))), "{result:?}");
+    }
+    server.try_send(&own, b"own").unwrap();
+    let mut bytes = [0; 7];
+    assert_eq!(client.receive_into(&mut bytes).unwrap(), 3);
 }

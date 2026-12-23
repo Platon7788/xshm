@@ -30,6 +30,15 @@ impl Wait {
     }
 }
 
+/// Пауза между попытками подключения. С нулевой C-ядро повторяло бы неудачную
+/// попытку без ожидания, занимая процессор целиком.
+pub(super) fn retry_milliseconds(delay: Duration) -> Result<u32> {
+    if delay.is_zero() {
+        return Err(Error::InvalidConfig);
+    }
+    Wait::For(delay).milliseconds()
+}
+
 /// Готовность, проверенная C-ядром; оба направления могут быть готовы вместе.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Readiness {
@@ -104,8 +113,7 @@ pub struct ChannelConfig {
 }
 impl Default for ChannelConfig {
     fn default() -> Self {
-        // SAFETY: функция не имеет предусловий; возвращает структуру по значению.
-        let config = unsafe { xipc_sys::xipc_channel_config_default() };
+        let config = xipc_sys::xipc_channel_config_default();
         Self {
             layout: config.layout,
             security: Security::default(),
@@ -158,8 +166,7 @@ pub struct MultiOptions {
 }
 impl Default for MultiOptions {
     fn default() -> Self {
-        // SAFETY: функция без предусловий, возвращает значения по умолчанию.
-        let raw = unsafe { xipc_sys::xipc_multi_options_default() };
+        let raw = xipc_sys::xipc_multi_options_default();
         Self {
             channel: ChannelConfig {
                 layout: raw.layout,
@@ -176,6 +183,7 @@ pub struct MultiClientOptions {
     /// Срок одного рукопожатия; C ограничивает его максимумом 8000 мс.
     pub handshake_timeout: Duration,
     /// Задержка при недоступных уведомлениях или неудачном рукопожатии.
+    /// Положительная: ноль отвергается как `Error::InvalidConfig`.
     pub retry_delay: Duration,
     /// Страховочное ожидание обнаружения; положительный срок либо None
     /// для ожидания только событий, без периодического пробуждения.
@@ -187,8 +195,7 @@ pub struct MultiClientOptions {
 }
 impl Default for MultiClientOptions {
     fn default() -> Self {
-        // SAFETY: функция без предусловий, возвращает значения по умолчанию.
-        let raw = unsafe { xipc_sys::xipc_multi_client_options_default() };
+        let raw = xipc_sys::xipc_multi_client_options_default();
         Self {
             handshake_timeout: Duration::from_millis(u64::from(raw.slot_timeout_ms)),
             retry_delay: Duration::from_millis(u64::from(raw.retry_delay_ms)),
@@ -205,6 +212,7 @@ pub struct ClientConnectOptions {
     /// Срок рукопожатия одной попытки, ограничиваемый также общим бюджетом.
     pub handshake_timeout: Duration,
     /// Задержка повторов при недоступных уведомлениях.
+    /// Положительная: ноль отвергается как `Error::InvalidConfig`.
     pub retry_delay: Duration,
     /// Положительный страхующий срок либо None для ожидания только событий.
     pub discovery_fallback: Option<Duration>,
@@ -215,8 +223,7 @@ pub struct ClientConnectOptions {
 }
 impl Default for ClientConnectOptions {
     fn default() -> Self {
-        // SAFETY: функция без предусловий, возвращает параметры по значению.
-        let raw = unsafe { xipc_sys::xipc_client_wait_options_default() };
+        let raw = xipc_sys::xipc_client_wait_options_default();
         Self {
             handshake_timeout: Duration::from_millis(u64::from(raw.handshake_timeout_ms)),
             retry_delay: Duration::from_millis(u64::from(raw.retry_delay_ms)),
@@ -250,8 +257,7 @@ pub struct DispatchOptions {
 }
 impl Default for DispatchOptions {
     fn default() -> Self {
-        // SAFETY: функция без предусловий, возвращает параметры по значению.
-        let raw = unsafe { xipc_sys::xipc_dispatch_options_default() };
+        let raw = xipc_sys::xipc_dispatch_options_default();
         Self {
             max_clients: raw.max_clients,
             lobby_timeout: Duration::from_millis(u64::from(raw.lobby_timeout_ms)),
@@ -283,8 +289,7 @@ pub struct DispatchClientOptions {
 }
 impl Default for DispatchClientOptions {
     fn default() -> Self {
-        // SAFETY: функция без предусловий, возвращает параметры по значению.
-        let raw = unsafe { xipc_sys::xipc_dispatch_client_options_default() };
+        let raw = xipc_sys::xipc_dispatch_client_options_default();
         Self {
             lobby_timeout: Wait::For(Duration::from_millis(u64::from(raw.lobby_timeout_ms))),
             response_timeout: Wait::For(Duration::from_millis(u64::from(raw.response_timeout_ms))),

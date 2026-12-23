@@ -4,10 +4,13 @@ use super::{
     Registration, Result, Wait,
 };
 use std::collections::VecDeque;
+use std::fmt;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle, ThreadId};
+use std::time::Duration;
 
 /// Наибольшая пачка команд либо входящих событий: ни одно направление не
 /// занимает worker надолго, пока ждёт другое.
@@ -47,11 +50,95 @@ impl Default for QueueLimits {
     }
 }
 
+/// Место в очереди, занятое в том числе командами, которые worker уже забрал.
+///
+/// Прибавляют только под lock очереди, поэтому проверка под ним окончательна:
+/// остальные могут лишь освобождать. Без lock ответ предварительный.
+///
+/// Отказ и освобождение упорядочены парой барьеров SeqCst. Отправитель отмечает,
+/// что ждёт места, получает Full и засыпает; worker освобождает место, затем в
+/// событии читает отметку. Release и Acquire не запрещают обоим прочесть старое:
+/// отправитель — занятое место, worker — снятую отметку, и тогда будить некому.
+/// Барьер стоит у отправителя между отметкой и повторным чтением счётчиков, а у
+/// worker между вычитанием и событием. Чей барьер раньше в общем порядке, того
+/// запись видит другой: либо отправитель находит место, либо worker — отметку.
+#[derive(Debug)]
+pub(super) struct Budget {
+    limits: QueueLimits,
+    commands: AtomicUsize,
+    bytes: AtomicUsize,
+}
+impl Budget {
+    pub(super) const fn new(limits: QueueLimits) -> Self {
+        Self {
+            limits,
+            commands: AtomicUsize::new(0),
+            bytes: AtomicUsize::new(0),
+        }
+    }
+    fn fits(&self, bytes: usize) -> bool {
+        self.commands.load(Ordering::Acquire) < self.limits.commands
+            && self
+                .bytes
+                .load(Ordering::Acquire)
+                .checked_add(bytes)
+                .is_some_and(|total| total <= self.limits.bytes)
+    }
+    /// Full возвращается только после барьера: успешный путь его не платит.
+    pub(super) fn check(&self, bytes: usize) -> Result<()> {
+        if self.fits(bytes) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        tests::reach(tests::Point::BeforeFull);
+        fence(Ordering::SeqCst);
+        if self.fits(bytes) {
+            Ok(())
+        } else {
+            Err(Error::Full)
+        }
+    }
+    /// Занять место; вызывающий держит lock очереди и уже проверил лимит.
+    pub(super) fn charge(&self, bytes: usize) {
+        self.commands.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+    /// Освободить место одной команды. Вызывается до её подтверждения и
+    /// событий: узнавший о них увидит и место.
+    pub(super) fn release(&self, bytes: usize) {
+        #[cfg(test)]
+        tests::reach(tests::Point::BeforeRelease);
+        self.bytes.fetch_sub(bytes, Ordering::Release);
+        self.commands.fetch_sub(1, Ordering::Release);
+        fence(Ordering::SeqCst);
+    }
+    #[cfg(test)]
+    pub(super) fn used(&self) -> (usize, usize) {
+        (
+            self.commands.load(Ordering::Acquire),
+            self.bytes.load(Ordering::Acquire),
+        )
+    }
+}
+
+/// Дождаться потока worker и вернуть его исход.
+pub(super) fn join(thread: JoinHandle<Result<()>>) -> Result<()> {
+    thread.join().unwrap_or_else(|payload| {
+        // Нагрузка чужая: её Drop тоже может паниковать, а stop вызывают и из
+        // Drop владельца. Вторую не освобождаем: цепочка может не кончиться.
+        if let Err(second) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+            std::mem::forget(second);
+        }
+        Err(Error::WorkerPanicked)
+    })
+}
+
 /// Отказ постановки owned-буфера в очередь. Команда не принята и не будет
 /// выполнена; исходный Vec возвращён без копирования или изменения capacity.
 /// После успешной постановки ошибки C приходят через CommandCompletion:
 /// в этом случае буфер уже принадлежит worker и не возвращается.
-#[derive(Debug, thiserror::Error)]
+/// `Debug` показывает длину буфера, но не содержимое: ошибку пишут в журнал.
+#[derive(thiserror::Error)]
 #[error("{error}")]
 pub struct OwnedSendError {
     /// Причина отказа, например Full или WorkerStopped.
@@ -60,15 +147,35 @@ pub struct OwnedSendError {
     /// Исходный буфер для повторной попытки или повторного использования.
     pub data: Vec<u8>,
 }
+impl fmt::Debug for OwnedSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnedSendError")
+            .field("error", &self.error)
+            .field("data", &Hidden(&self.data))
+            .finish()
+    }
+}
+/// Сообщение в `Debug`: только длина.
+pub(super) struct Hidden<'a>(pub &'a [u8]);
+impl fmt::Debug for Hidden<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} байт", self.0.len())
+    }
+}
 
 /// Однократное подтверждение фактической операции C, а не постановки в очередь.
 /// Drop подтверждения не отменяет команду; stop отменяет невыполненные команды.
+/// Постановка в очередь ещё не отправка: Full кольца и обрыв приходят только сюда.
 #[derive(Debug)]
 pub struct CommandCompletion {
     receiver: mpsc::Receiver<Result<()>>,
     worker: ThreadId,
 }
 impl CommandCompletion {
+    #[cfg(test)]
+    pub(super) fn is_pending(&self) -> bool {
+        matches!(self.receiver.try_recv(), Err(mpsc::TryRecvError::Empty))
+    }
     pub(super) const fn new(receiver: mpsc::Receiver<Result<()>>, worker: ThreadId) -> Self {
         Self { receiver, worker }
     }
@@ -84,13 +191,23 @@ impl CommandCompletion {
     /// команду; для отмены очереди остановите worker. В его callback ожидание
     /// запрещено так же, как для wait. Результат подтверждает C-операцию,
     /// но не чтение сообщения пиром.
-    pub fn wait_timeout(self, duration: std::time::Duration) -> Result<()> {
+    ///
+    /// Подтверждение расходуется и при Timeout: исход команды узнать уже
+    /// нельзя. Чтобы продолжить ожидание, используйте
+    /// [`result_timeout`](Self::result_timeout).
+    pub fn wait_timeout(self, duration: Duration) -> Result<()> {
+        self.result_timeout(duration)?.ok_or(Error::Timeout)
+    }
+    /// Как wait_timeout, но подтверждение сохраняется: None означает, что срок
+    /// истёк, а команда ещё не исполнена, и ждать можно снова.
+    /// После результата подтверждение повторно не используется.
+    pub fn result_timeout(&self, duration: Duration) -> Result<Option<()>> {
         if self.worker == thread::current().id() {
             return Err(Error::WouldDeadlock);
         }
         match self.receiver.recv_timeout(duration) {
-            Ok(result) => result,
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(Error::Timeout),
+            Ok(result) => result.map(Some),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::WorkerStopped),
         }
     }
@@ -105,10 +222,21 @@ impl CommandCompletion {
     }
 }
 
-#[derive(Debug)]
 enum Operation {
     Send { data: Vec<u8>, overwrite: bool },
     Disconnect,
+}
+impl fmt::Debug for Operation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Send { data, overwrite } => f
+                .debug_struct("Send")
+                .field("data", &Hidden(data))
+                .field("overwrite", overwrite)
+                .finish(),
+            Self::Disconnect => f.write_str("Disconnect"),
+        }
+    }
 }
 #[derive(Debug)]
 struct Command {
@@ -120,29 +248,36 @@ struct Command {
 #[derive(Debug, Default)]
 struct Queue {
     commands: VecDeque<Command>,
-    bytes: usize,
-    stop: bool,
-    closed: bool,
     sleep: Sleep,
 }
 #[derive(Debug)]
 struct Shared {
     queue: Mutex<Queue>,
     wake: DispatchWake,
-    limits: QueueLimits,
+    budget: Budget,
     worker: ThreadId,
+    /// Меняются только под lock очереди, читаются и без него.
+    stop: AtomicBool,
+    closed: AtomicBool,
     /// Команды, поставленные самим worker из обработчика и ещё не учтённые
     /// циклом. Пишет и читает только поток worker.
     own: AtomicUsize,
+    /// Подмена отказа ядра при пробуждении.
+    #[cfg(test)]
+    fail_wake: AtomicBool,
 }
 impl Shared {
     fn new(wake: DispatchWake, limits: QueueLimits) -> Self {
         Self {
             queue: Mutex::new(Queue::default()),
             wake,
-            limits,
+            budget: Budget::new(limits),
             worker: thread::current().id(),
+            stop: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             own: AtomicUsize::new(0),
+            #[cfg(test)]
+            fail_wake: AtomicBool::new(false),
         }
     }
     fn lock(&self) -> MutexGuard<'_, Queue> {
@@ -150,54 +285,67 @@ impl Shared {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+    /// Разбудить worker; ошибка не меняет состояние сна.
+    fn signal(&self, queue: &mut Queue) -> Result<()> {
+        #[cfg(test)]
+        if self.fail_wake.load(Ordering::Relaxed) {
+            return Err(Error::KernelCall);
+        }
+        self.wake.wake()?;
+        queue.sleep = Sleep::Awake;
+        Ok(())
+    }
     fn stop(&self) -> Result<()> {
         let mut queue = self.lock();
-        if queue.closed {
+        if self.closed.load(Ordering::Acquire) {
             return Ok(());
         }
-        queue.stop = true;
+        self.stop.store(true, Ordering::Release);
         if queue.sleep != Sleep::Awake {
-            self.wake.wake()?;
-            queue.sleep = Sleep::Awake;
+            self.signal(&mut queue)?;
         }
         Ok(())
     }
     fn stopped(&self) -> bool {
-        let queue = self.lock();
-        queue.stop || queue.closed
+        self.stop.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire)
     }
-    /// Место в очереди для команды: новый занятый объём либо причина отказа.
-    fn admit(&self, queue: &Queue, bytes: usize) -> Result<usize> {
-        if queue.stop || queue.closed {
+    /// Причина отказа команде. Окончательна только под lock очереди.
+    fn admit(&self, bytes: usize) -> Result<()> {
+        if self.stopped() {
             return Err(Error::WorkerStopped);
         }
-        queue
-            .bytes
-            .checked_add(bytes)
-            .filter(|&total| {
-                queue.commands.len() < self.limits.commands && total <= self.limits.bytes
-            })
-            .ok_or(Error::Full)
+        self.budget.check(bytes)
     }
-    /// Следующая команда; Break — запрошен stop.
-    fn take(&self) -> ControlFlow<(), Option<Command>> {
-        let mut queue = self.lock();
-        if queue.stop {
+    /// Следующая команда; Break — запрошен stop. Очередь забирается целиком,
+    /// чтобы не брать её lock на каждую команду.
+    fn take(&self, taken: &mut VecDeque<Command>) -> ControlFlow<(), Option<Command>> {
+        if self.stop.load(Ordering::Acquire) {
             return ControlFlow::Break(());
         }
-        queue.sleep = Sleep::Awake;
-        let command = queue.commands.pop_front();
+        if taken.is_empty() {
+            let mut queue = self.lock();
+            queue.sleep = Sleep::Awake;
+            std::mem::swap(&mut queue.commands, taken);
+        }
+        let command = taken.pop_front();
         if let Some(command) = &command {
-            queue.bytes -= command.bytes;
+            self.budget.release(command.bytes);
         }
         ControlFlow::Continue(command)
     }
     /// Выбрать ожидание. Infinite разрешён, только если под этим же lock
     /// очередь пуста: команда, вставленная позже, увидит Idle и подаст сигнал,
     /// а он сохраняется до ожидания, даже если worker ещё не уснул.
-    fn park(&self) -> ControlFlow<(), Wait> {
+    fn park(&self, taken: &VecDeque<Command>) -> ControlFlow<(), Wait> {
+        if !taken.is_empty() {
+            return if self.stop.load(Ordering::Acquire) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(Wait::Immediate)
+            };
+        }
         let mut queue = self.lock();
-        if queue.stop {
+        if self.stop.load(Ordering::Acquire) {
             return ControlFlow::Break(());
         }
         if queue.commands.is_empty() {
@@ -212,19 +360,23 @@ impl Shared {
     fn unpark(&self) {
         self.lock().sleep = Sleep::Awake;
     }
+    /// Закрыть очередь, затем отменить уже забранные и оставшиеся команды.
+    fn close(&self, taken: VecDeque<Command>) {
+        let commands = {
+            let mut queue = self.lock();
+            self.closed.store(true, Ordering::Release);
+            std::mem::take(&mut queue.commands)
+        };
+        for command in taken.into_iter().chain(commands) {
+            self.budget.release(command.bytes);
+            let _delivered = command.reply.send(Err(Error::WorkerStopped));
+        }
+    }
 }
 struct CloseQueue(Arc<Shared>);
 impl Drop for CloseQueue {
     fn drop(&mut self) {
-        let commands = {
-            let mut queue = self.0.lock();
-            queue.closed = true;
-            queue.bytes = 0;
-            std::mem::take(&mut queue.commands)
-        };
-        for command in commands {
-            let _delivered = command.reply.send(Err(Error::WorkerStopped));
-        }
+        self.0.close(VecDeque::new());
     }
 }
 
@@ -241,17 +393,15 @@ impl DispatchSender {
     ) -> std::result::Result<CommandCompletion, (Error, T)> {
         let own = thread::current().id() == self.0.worker;
         let mut queue = self.0.lock();
-        let total = match self.0.admit(&queue, bytes) {
-            Ok(total) => total,
-            Err(error) => return Err((error, input)),
-        };
+        if let Err(error) = self.0.admit(bytes) {
+            return Err((error, input));
+        }
         // Worker берёт команды под этим же lock. Сигнал до вставки безопасен:
         // он не увидит пустую очередь, а при ошибке исходный input не потреблён.
-        if queue.sleep == Sleep::Idle {
-            if let Err(error) = self.0.wake.wake() {
-                return Err((error, input));
-            }
-            queue.sleep = Sleep::Awake;
+        if queue.sleep == Sleep::Idle
+            && let Err(error) = self.0.signal(&mut queue)
+        {
+            return Err((error, input));
         }
         if own {
             self.0.own.fetch_add(1, Ordering::Relaxed);
@@ -263,7 +413,7 @@ impl DispatchSender {
             reply,
             bytes,
         });
-        queue.bytes = total;
+        self.0.budget.charge(bytes);
         Ok(CommandCompletion {
             receiver,
             worker: self.0.worker,
@@ -282,7 +432,7 @@ impl DispatchSender {
         if u32::try_from(len).is_err() {
             return Err(Error::LengthTooLarge);
         }
-        self.0.admit(&self.0.lock(), len)?;
+        self.0.admit(len)?;
         self.submit(peer, len, copy(), |data| Operation::Send {
             data,
             overwrite,
@@ -309,6 +459,7 @@ impl DispatchSender {
     }
     /// Поставить отправку без вытеснения. Full здесь означает очередь команд;
     /// Full в подтверждении означает заполненное кольцо. Автоповтора нет.
+    /// Место команды освобождается до её подтверждения.
     /// Данные копируются до постановки: на время вызова копия существует сверх
     /// лимита очереди, даже если затем вернётся Full.
     pub fn submit_try_send(&self, peer: &DispatchPeer, data: &[u8]) -> Result<CommandCompletion> {
@@ -377,6 +528,10 @@ impl DispatchSender {
 /// свои соединения закроют и клиенты: до этого новый сервер может получить
 /// NameCollision. Больше обработчик не вызывается, stop возвращает ту же
 /// ошибку. Обычная остановка и паника самого обработчика события Failed не дают.
+///
+/// Не вызывайте stop и не освобождайте worker в `DllMain` и в деструкторах
+/// статических объектов DLL. Там удерживается блокировка загрузчика, без
+/// которой поток worker не завершится: ожидание не кончится никогда.
 ///
 /// ```no_run
 /// use xshm::{DispatchEvent, DispatchOptions, DispatchWorker, QueueLimits};
@@ -460,14 +615,15 @@ impl DispatchWorker {
                     }
                 };
                 let shared = Arc::new(Shared::new(server.wake_handle(), limits));
+                let mut taken = VecDeque::new();
                 // Очередь закрывается перед C free, также при unwind worker-а.
-                let close = CloseQueue(shared.clone());
+                let _close = CloseQueue(shared.clone());
                 if ready.send(Ok(shared.clone())).is_err() {
                     return Ok(());
                 }
                 let sender = DispatchSender(shared);
-                let result = serve(&mut server, &sender, capacity, &mut handler);
-                drop(close);
+                let result = serve(&mut server, &sender, capacity, &mut taken, &mut handler);
+                sender.0.close(taken);
                 drop(server);
                 result.map_err(|error| {
                     let error = Arc::new(error);
@@ -484,11 +640,11 @@ impl DispatchWorker {
         let shared = match receiver.recv() {
             Ok(Ok(shared)) => shared,
             Ok(Err(error)) => {
-                thread.join().map_err(|_| Error::WorkerPanicked)??;
+                join(thread)?;
                 return Err(error);
             }
             Err(_) => {
-                thread.join().map_err(|_| Error::WorkerPanicked)??;
+                join(thread)?;
                 return Err(Error::WorkerStopped);
             }
         };
@@ -504,6 +660,11 @@ impl DispatchWorker {
     }
     /// Остановить и дождаться worker. Отменяет ещё не выполненные команды.
     /// Повторный вызов сохраняет ошибку предыдущего завершения.
+    ///
+    /// Если разбудить поток не удалось (например, [`Error::KernelCall`]), stop
+    /// возвращает ошибку, не дожидаясь его. Остановка при этом уже запрошена,
+    /// поток остаётся у владельца, и stop можно повторить. Drop повторить
+    /// нельзя: при таком отказе он не ждёт, и callbacks возможны после него.
     pub fn stop(&mut self) -> Result<()> {
         if let Some(thread) = &self.thread {
             if thread.thread().id() == thread::current().id() {
@@ -512,17 +673,13 @@ impl DispatchWorker {
             }
             self.sender.request_stop()?;
         }
-        if let Some(thread) = self.thread.take() {
-            let result = match thread.join() {
-                Ok(result) => result,
-                Err(_) => Err(Error::WorkerPanicked),
-            };
-            if let Err(error) = result {
-                self.failure = Some(match error {
-                    Error::WorkerFailed(error) => error,
-                    error => Arc::new(error),
-                });
-            }
+        if let Some(thread) = self.thread.take()
+            && let Err(error) = join(thread)
+        {
+            self.failure = Some(match error {
+                Error::WorkerFailed(error) => error,
+                error => Arc::new(error),
+            });
         }
         match &self.failure {
             Some(error) => Err(Error::WorkerFailed(error.clone())),
@@ -545,6 +702,7 @@ fn serve<F>(
     server: &mut DispatchServer,
     sender: &DispatchSender,
     capacity: usize,
+    taken: &mut VecDeque<Command>,
     handler: &mut F,
 ) -> Result<()>
 where
@@ -553,11 +711,11 @@ where
     let shared = &sender.0;
     let mut buffer = vec![0; capacity];
     loop {
-        if run_commands(server, shared, BATCH).is_break() {
+        if run_commands(server, shared, taken, BATCH).is_break() {
             return Ok(());
         }
         for _ in 0..BATCH {
-            let ControlFlow::Continue(wait) = shared.park() else {
+            let ControlFlow::Continue(wait) = shared.park(taken) else {
                 return Ok(());
             };
             let event = server.next_event(&mut buffer, wait)?;
@@ -572,7 +730,7 @@ where
             // Ответы обработчика не копятся всю пачку: иначе малая очередь,
             // которой хватало на одно событие, возвращала бы ему Full.
             let own = shared.own.swap(0, Ordering::Relaxed).min(BATCH);
-            if run_commands(server, shared, own).is_break() {
+            if run_commands(server, shared, taken, own).is_break() {
                 return Ok(());
             }
         }
@@ -580,9 +738,14 @@ where
 }
 
 /// Исполнить не более limit команд; Break — запрошен stop.
-fn run_commands(server: &mut DispatchServer, shared: &Shared, limit: usize) -> ControlFlow<()> {
+fn run_commands(
+    server: &mut DispatchServer,
+    shared: &Shared,
+    taken: &mut VecDeque<Command>,
+    limit: usize,
+) -> ControlFlow<()> {
     for _ in 0..limit {
-        let Some(command) = shared.take()? else {
+        let Some(command) = shared.take(taken)? else {
             break;
         };
         let result = match command.operation {
@@ -605,7 +768,66 @@ fn run_commands(server: &mut DispatchServer, shared: &Shared, limit: usize) -> C
 pub(super) mod tests {
     use super::*;
     use crate::{Client, DispatchClientOptions};
-    use std::time::Duration;
+
+    /// Место в Budget, где тест вмешивается вместо другого потока.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(in crate::transport) enum Point {
+        /// Первая проверка места не нашла.
+        BeforeFull,
+        /// Место команды ещё занято.
+        BeforeRelease,
+    }
+    type Observer = Box<dyn FnMut(Point)>;
+    thread_local! {
+        static OBSERVER: std::cell::RefCell<Option<Observer>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    /// На время вызова наблюдатель снят: его действия сами себя не наблюдают.
+    pub(in crate::transport) fn reach(point: Point) {
+        if let Some(mut observer) = OBSERVER.take() {
+            observer(point);
+            OBSERVER.set(Some(observer));
+        }
+    }
+    /// Наблюдать за Budget в этом потоке, пока выполняется `run`.
+    pub(in crate::transport) fn observed(
+        observer: impl FnMut(Point) + 'static,
+        run: impl FnOnce(),
+    ) {
+        OBSERVER.set(Some(Box::new(observer)));
+        run();
+        OBSERVER.set(None);
+    }
+
+    /// Отказ, во время которого место освободилось, — уже не отказ: событие об
+    /// этом месте могло пройти до того, как отправитель начал его ждать.
+    #[test]
+    fn space_released_during_the_check_is_not_reported_as_full() {
+        for limits in [
+            QueueLimits {
+                commands: 1,
+                bytes: 8,
+            },
+            QueueLimits {
+                commands: 2,
+                bytes: 4,
+            },
+        ] {
+            let budget = Arc::new(Budget::new(limits));
+            budget.charge(4);
+            assert!(matches!(budget.check(4), Err(Error::Full)));
+            let other = budget.clone();
+            observed(
+                move |point| {
+                    if point == Point::BeforeFull {
+                        other.release(4);
+                    }
+                },
+                || budget.check(4).unwrap(),
+            );
+            assert_eq!(budget.used(), (0, 0));
+        }
+    }
 
     /// Ожидание, которое не истекает, пока сигнал не потерян.
     pub(in crate::transport) const LOST: Duration = Duration::from_secs(10);
@@ -659,10 +881,8 @@ pub(super) mod tests {
             vec![2; 4]
         });
         assert!(matches!(rejected, Err(Error::Full)));
-        {
-            let queue = sender.0.lock();
-            assert_eq!((queue.bytes, queue.commands.len()), (5, 1));
-        }
+        assert_eq!(sender.0.budget.used(), (1, 5));
+        assert_eq!(sender.0.lock().commands.len(), 1);
         let rejected = sender.submit_copied(&peer, 4, false, || panic!("лишняя копия"));
         assert!(matches!(rejected, Err(Error::Full)));
         let rejected = sender.submit_copied(&peer, 3, true, || {
@@ -684,22 +904,93 @@ pub(super) mod tests {
             DispatchEvent::Timeout => false,
             event => panic!("{event:?}"),
         };
-        let infinite = || matches!(sender.0.park(), ControlFlow::Continue(Wait::Infinite));
-        assert!(infinite());
+        let taken = &mut VecDeque::new();
+        let infinite =
+            |taken: &_| matches!(sender.0.park(taken), ControlFlow::Continue(Wait::Infinite));
+        assert!(infinite(taken));
         sender.submit_try_send(&peer, b"1").unwrap();
         assert!(woken());
         // Сигнал уже подан: следующие команды его не повторяют.
         sender.submit_try_send(&peer, b"2").unwrap();
         assert!(!woken());
-        assert!(!infinite(), "очередь не пуста: спать нельзя");
-        while let ControlFlow::Continue(Some(_)) = sender.0.take() {}
+        assert!(!infinite(taken), "очередь не пуста: спать нельзя");
+        while let ControlFlow::Continue(Some(_)) = sender.0.take(taken) {}
         sender.submit_try_send(&peer, b"3").unwrap();
         assert!(!woken(), "worker не спит и сам увидит команду");
-        while let ControlFlow::Continue(Some(_)) = sender.0.take() {}
-        assert!(infinite());
+        while let ControlFlow::Continue(Some(_)) = sender.0.take(taken) {}
+        assert!(infinite(taken));
+        assert!(matches!(sender.0.take(taken), ControlFlow::Continue(None)));
+        sender.submit_try_send(&peer, b"4").unwrap();
+        assert!(!woken(), "worker взялся за очередь после пробуждения");
+        while let ControlFlow::Continue(Some(_)) = sender.0.take(taken) {}
+        assert!(infinite(taken));
         sender.request_stop().unwrap();
         assert!(woken());
-        assert!(sender.0.park().is_break());
+        assert!(sender.0.park(taken).is_break());
+    }
+
+    #[test]
+    fn taken_commands_keep_order_and_budget_without_the_lock() {
+        let (server, peer, _client) = connected("taken_dispatch");
+        let limits = QueueLimits {
+            commands: 3,
+            bytes: 64,
+        };
+        let sender = DispatchSender(Arc::new(Shared::new(server.wake_handle(), limits)));
+        let byte = |command: ControlFlow<(), Option<Command>>| match command {
+            ControlFlow::Continue(Some(Command {
+                operation: Operation::Send { data, .. },
+                ..
+            })) => data[0],
+            command => panic!("{command:?}"),
+        };
+        for n in 0..3 {
+            sender.submit_try_send(&peer, &[n]).unwrap();
+        }
+        let mut taken = VecDeque::new();
+        assert_eq!(byte(sender.0.take(&mut taken)), 0);
+        assert_eq!((taken.len(), sender.0.lock().commands.len()), (2, 0));
+        // Не начатые команды занимают место, начатая — уже нет.
+        assert_eq!(sender.0.budget.used(), (2, 2));
+        sender.submit_try_send(&peer, &[3]).unwrap();
+        assert!(matches!(
+            sender.submit_try_send(&peer, &[4]),
+            Err(Error::Full)
+        ));
+        let (done_tx, done_rx) = mpsc::channel();
+        let guard = sender.0.lock();
+        let shared = sender.0.clone();
+        let worker = thread::spawn(move || {
+            assert!(shared.admit(1).is_err());
+            assert!(matches!(
+                shared.park(&taken),
+                ControlFlow::Continue(Wait::Immediate)
+            ));
+            let command = shared.take(&mut taken);
+            done_tx.send((command, taken)).unwrap();
+        });
+        let result = done_rx.recv_timeout(LOST);
+        drop(guard);
+        worker.join().unwrap();
+        let (command, mut taken) = result.expect("ожидание занятого lock");
+        assert_eq!(byte(command), 1);
+        // Новая команда не обгоняет забранные.
+        assert_eq!(byte(sender.0.take(&mut taken)), 2);
+        assert_eq!(byte(sender.0.take(&mut taken)), 3);
+        assert_eq!(sender.0.budget.used(), (0, 0));
+    }
+
+    #[test]
+    fn debug_shows_the_length_of_messages_and_not_their_bytes() {
+        let (server, peer, _client) = connected("debug_dispatch");
+        let limits = QueueLimits::default();
+        let sender = DispatchSender(Arc::new(Shared::new(server.wake_handle(), limits)));
+        sender.submit_try_send(&peer, &[201; 3]).unwrap();
+        let queue = format!("{:?}", sender.0.lock().commands);
+        assert!(
+            queue.contains("3 байт") && !queue.contains("201, 201"),
+            "{queue}"
+        );
     }
 
     /// Настоящие очередь и порт C, но с задержками в окнах между park и
@@ -742,8 +1033,9 @@ pub(super) mod tests {
             }
             let mut delay = Delay::new(SENDERS);
             let mut expected = [0; SENDERS as usize];
+            let mut taken = VecDeque::new();
             loop {
-                while let ControlFlow::Continue(Some(command)) = sender.0.take() {
+                while let ControlFlow::Continue(Some(command)) = sender.0.take(&mut taken) {
                     let Operation::Send { data, .. } = &command.operation else {
                         panic!("expected send");
                     };
@@ -758,7 +1050,7 @@ pub(super) mod tests {
                     break;
                 }
                 delay.pass();
-                if matches!(sender.0.park(), ControlFlow::Continue(Wait::Infinite)) {
+                if matches!(sender.0.park(&taken), ControlFlow::Continue(Wait::Infinite)) {
                     delay.pass();
                     let event = server.next_event(&mut buffer, Wait::For(LOST)).unwrap();
                     assert!(matches!(event, DispatchEvent::Wake), "{event:?}");
@@ -767,6 +1059,57 @@ pub(super) mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn cancelled_commands_release_their_space_before_the_outcome() {
+        let (server, peer, _client) = connected("release_dispatch");
+        let limits = QueueLimits::default();
+        let sender = DispatchSender(Arc::new(Shared::new(server.wake_handle(), limits)));
+        let pending = [(); 2].map(|()| sender.submit_try_send(&peer, b"data").unwrap());
+        let mut taken = VecDeque::new();
+        std::mem::swap(&mut taken, &mut sender.0.lock().commands);
+        let queued = sender.submit_try_send(&peer, b"last").unwrap();
+        let mut order = pending.into_iter().chain([queued]);
+        let shared = sender.0.clone();
+        observed(
+            move |_| {
+                let next = order.next().unwrap();
+                assert!(next.is_pending(), "исход известен раньше места");
+            },
+            || shared.close(taken),
+        );
+        assert_eq!(sender.0.budget.used(), (0, 0));
+    }
+
+    #[test]
+    fn stop_can_be_repeated_after_a_failed_wake() {
+        let lobby = format!("xshm_stop_dispatch_{}", std::process::id());
+        let limits = QueueLimits::default();
+        let options = DispatchOptions::default();
+        let mut worker = DispatchWorker::start(&lobby, options, limits, |_, _| {}).unwrap();
+        let shared = worker.sender.0.clone();
+        // Новая очередь тоже считается спящей. После исполненной команды сон
+        // означает, что поток дошёл до ожидания и сам stop уже не увидит.
+        let (_server, foreign, _client) = connected("stop_foreign");
+        let completion = worker.sender().submit_disconnect(&foreign).unwrap();
+        assert!(matches!(
+            completion.wait_timeout(LOST),
+            Err(Error::Disconnected(_))
+        ));
+        shared.fail_wake.store(true, Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        while shared.lock().sleep != Sleep::Idle {
+            assert!(started.elapsed() < LOST, "worker не засыпает");
+            thread::yield_now();
+        }
+        for _ in 0..2 {
+            assert!(matches!(worker.stop(), Err(Error::KernelCall)));
+            assert!(worker.is_stopped());
+        }
+        shared.fail_wake.store(false, Ordering::Relaxed);
+        worker.stop().unwrap();
+        assert!(shared.closed.load(Ordering::Acquire), "поток завершён");
     }
 
     #[test]
@@ -795,12 +1138,9 @@ pub(super) mod tests {
             let error = sender.submit_try_send_owned(&peer, oversized).unwrap_err();
             assert!(matches!(error.error, Error::Full));
             assert_eq!(error.data.as_ptr(), rejected_pointer);
-            let command = {
-                let mut queue = sender.0.queue.lock().unwrap();
-                assert_eq!(queue.bytes, 64);
-                let command = queue.commands.pop_front().unwrap();
-                queue.bytes -= command.bytes;
-                command
+            assert_eq!(sender.0.budget.used(), (1, 64));
+            let ControlFlow::Continue(Some(command)) = sender.0.take(&mut VecDeque::new()) else {
+                panic!("команда не принята");
             };
             match command.operation {
                 Operation::Send {
@@ -847,9 +1187,8 @@ pub(super) mod tests {
             ));
             assert_eq!(error.data.as_ptr(), pointer);
             data = error.data;
-            let queue = sender.0.lock();
-            assert!(queue.commands.is_empty());
-            assert_eq!(queue.bytes, 0);
+            assert!(sender.0.lock().commands.is_empty());
+            assert_eq!(sender.0.budget.used(), (0, 0));
         }
         // Stop с отказавшим сигналом тоже можно повторить, а не считать поданным.
         for _ in 0..2 {

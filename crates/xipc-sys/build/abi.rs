@@ -62,7 +62,26 @@ const ENUM_CODES: [(&str, &str, usize); 5] = [
     ("DispatchEventKind", "event", 1),
 ];
 
-const KNOWN_USE: &str = "use std :: ffi :: { c_char , c_void } ;";
+const FFI_USE: &str = "ffi :: { c_char , c_void } ;";
+const MARKER_USE: &str = "marker :: { PhantomData , PhantomPinned } ;";
+/// Непрозрачный тип C целиком: маркер снимает Send, Sync и Unpin.
+const OPAQUE_BODY: &str =
+    "_private : [ u8 ; 0 ] , _marker : PhantomData < ( * mut u8 , PhantomPinned ) > , }";
+/// Не компилируется, если у типа есть автотрейт: тогда подходят обе реализации
+/// и вывод `_` неоднозначен.
+const NO_AUTO_TRAIT: &str = "macro_rules! no_auto_trait {
+    ($name:ident: $auto:ident) => {
+        const _: () = {
+            trait Ambiguous<Marker> {
+                const CHECKED: () = ();
+            }
+            impl<T> Ambiguous<()> for T {}
+            impl<T: $auto> Ambiguous<u8> for T {}
+            <$name as Ambiguous<_>>::CHECKED
+        };
+    };
+}
+";
 const LAYOUT_INCLUDE: &str =
     r#"include ! ( concat ! ( env ! ( "OUT_DIR" ) , "/abi_layout.rs" ) ) ;"#;
 
@@ -226,7 +245,11 @@ impl<'a> Parser<'a> {
         while self.position < self.tokens.len() {
             let start = self.tokens[self.position];
             match start.text {
-                "use" => self.expect(KNOWN_USE)?,
+                "use" => {
+                    self.expect("use std ::")?;
+                    let marker = self.peek() == "marker";
+                    self.expect(if marker { MARKER_USE } else { FFI_USE })?;
+                }
                 "include" => {
                     self.expect(LAYOUT_INCLUDE)?;
                     found.layout_includes += 1;
@@ -235,9 +258,19 @@ impl<'a> Parser<'a> {
                 "unsafe" => {
                     self.expect(r#"unsafe extern "C" {"#)?;
                     while !self.accept("}") {
-                        self.expect("pub fn")?;
+                        self.expect("pub")?;
+                        let safe = self.accept("safe");
+                        self.expect("fn")?;
                         let name = self.identifier()?;
                         let signature = self.signature(true)?;
+                        if safe && !signature.parameters.is_empty() {
+                            let text = format!(
+                                "безопасная функция `{}` принимает параметры: их \
+                                 предусловия здесь не проверяются",
+                                name.text
+                            );
+                            return error(name.line, text);
+                        }
                         self.expect(";")?;
                         found.functions.push((name, signature));
                     }
@@ -323,7 +356,7 @@ impl<'a> Parser<'a> {
         let name = self.type_name()?;
         self.expect("{")?;
         if self.peek() == "_private" {
-            self.expect("_private : [ u8 ; 0 ] , }")?;
+            self.expect(OPAQUE_BODY)?;
             found.opaque.push(name);
             return Ok(());
         }
@@ -575,7 +608,7 @@ pub fn generate(source: &str, pointer: usize) -> Result<Checks> {
          #define ABI_IS(object, type) _Generic(&(object), type: 1, default: 0)\n",
     );
     let mut packed = String::from("// Generated from src/lib.rs by build/abi.rs.\n");
-    let mut rust = String::new();
+    let mut rust = String::from(NO_AUTO_TRAIT);
     let mut check = |condition: String, line: usize, text: String| {
         // Запись в String не возвращает ошибок.
         let _ = writeln!(c, "_Static_assert({condition}, \"lib.rs:{line}: {text}\");");
@@ -610,6 +643,9 @@ pub fn generate(source: &str, pointer: usize) -> Result<Checks> {
             name.line,
             format!("{c} is missing"),
         );
+        for auto in ["Send", "Sync", "Unpin"] {
+            let _ = writeln!(rust, "no_auto_trait!({}: {auto});", name.text);
+        }
     }
     for (name, (line, fields)) in &found.structs {
         let c = c_name(name);

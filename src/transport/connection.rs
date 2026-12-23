@@ -1,5 +1,6 @@
 //! Эксклюзивное владение C-соединениями и заимствованная серверная сессия.
 use super::error::check;
+use super::options::retry_milliseconds;
 use super::{CancellationToken, ChannelConfig, Error, PrivateNamespace, Result, Wait};
 use std::cell::Cell;
 use std::ffi::CString;
@@ -60,8 +61,7 @@ impl Owned {
         })
     }
     fn new(namespace: Option<PrivateNamespace>) -> Result<Self> {
-        // SAFETY: C-аллокатор не имеет предусловий.
-        let ptr = NonNull::new(unsafe { xipc_sys::xipc_conn_alloc() }).ok_or(Error::Allocation)?;
+        let ptr = NonNull::new(xipc_sys::xipc_conn_alloc()).ok_or(Error::Allocation)?;
         Ok(Self {
             ptr,
             _not_sync: PhantomData,
@@ -152,6 +152,25 @@ impl Drop for Owned {
 
 /// Клиентская сторона: перемещаема между потоками, но не разделяется без lock.
 ///
+/// Отказ отправки не означает, что читать больше нечего:
+///
+/// ```
+/// use xshm::{ChannelConfig, Client, Error, Server, Wait};
+/// let wait = Wait::For(std::time::Duration::from_secs(5));
+/// let name = format!("xshm_doc_last_frame_{}", std::process::id());
+/// let mut server = Server::bind(&name, ChannelConfig::default())?;
+/// let connecting = std::thread::spawn(move || Client::connect(&name, wait, None));
+/// let mut session = server.accept(wait, None)?;
+/// let mut client = connecting.join().unwrap()?;
+/// session.try_send(b"BYE")?;
+/// drop(session);
+/// assert!(matches!(client.try_send(b"data"), Err(Error::Disconnected(_))));
+/// let mut buffer = [0; 3];
+/// assert_eq!(client.receive_into(&mut buffer)?, 3); // последнее сообщение цело
+/// assert!(matches!(client.receive_into(&mut buffer), Err(Error::Disconnected(_))));
+/// # Ok::<(), Error>(())
+/// ```
+///
 /// ```compile_fail
 /// fn requires_sync<T: Sync>() {}
 /// requires_sync::<xshm::Client>();
@@ -185,7 +204,7 @@ impl Client {
         };
         let raw = xipc_sys::ClientWaitOptions {
             handshake_timeout_ms: Wait::For(options.handshake_timeout).milliseconds()?,
-            retry_delay_ms: Wait::For(options.retry_delay).milliseconds()?,
+            retry_delay_ms: retry_milliseconds(options.retry_delay)?,
             discovery_fallback_ms: fallback,
             security: &raw const security,
             ns: options
@@ -285,7 +304,7 @@ impl Client {
         };
         let raw = xipc_sys::MultiClientOptions {
             slot_timeout_ms: Wait::For(options.handshake_timeout).milliseconds()?,
-            retry_delay_ms: Wait::For(options.retry_delay).milliseconds()?,
+            retry_delay_ms: retry_milliseconds(options.retry_delay)?,
             ns: options
                 .namespace
                 .as_ref()
@@ -385,23 +404,52 @@ impl Server {
     }
     /// Принять клиента. Пока Session жива, повторный accept и Drop сервера недоступны.
     /// Уже зафиксированное рукопожатие может выиграть гонку с отменой.
+    ///
+    /// Сессию, оставленную через [`std::mem::forget`], новый accept завершает
+    /// так же, как её Drop: клиент получает отключение.
     pub fn accept(
         &mut self,
         wait: Wait,
         cancel: Option<&CancellationToken>,
     ) -> Result<Session<'_>> {
         let ms = wait.milliseconds()?;
-        // SAFETY: эксклюзивный живой сервер; заимствованный cancel держит HANDLE.
-        let code = unsafe {
-            xipc_sys::xipc_server_accept(self.0.ptr.as_ptr(), ms, CancellationToken::handle(cancel))
+        let server = self.0.ptr.as_ptr();
+        let accept = || {
+            // SAFETY: эксклюзивный живой сервер; заимствованный cancel держит HANDLE.
+            unsafe { xipc_sys::xipc_server_accept(server, ms, CancellationToken::handle(cancel)) }
         };
+        let mut code = accept();
+        if code == status::ALREADY_CONNECTED {
+            // Session заимствует сервер, поэтому живой она быть не может: её
+            // Drop пропущен. Этот отказ C даёт до ожидания, и срок не тратится.
+            drop(Session(&mut self.0));
+            code = accept();
+        }
         self.0.status(code)?;
         Ok(Session(&mut self.0))
     }
 }
 
 /// Принятая сессия. Drop отключает клиента, сохраняя слушатель для нового accept.
+///
+/// Забытая сессия закрывается сразу, поэтому это предупреждение компилятора:
+///
+/// ```compile_fail
+/// #![deny(unused_must_use)]
+/// fn serve(server: &mut xshm::Server) -> xshm::Result<()> {
+///     server.accept(xshm::Wait::Infinite, None)?;
+///     Ok(())
+/// }
+/// ```
+/// ```
+/// #![deny(unused_must_use)]
+/// fn serve(server: &mut xshm::Server) -> xshm::Result<()> {
+///     drop(server.accept(xshm::Wait::Infinite, None)?);
+///     Ok(())
+/// }
+/// ```
 #[derive(Debug)]
+#[must_use = "Drop сессии сразу отключает клиента"]
 pub struct Session<'server>(&'server mut Owned);
 impl Drop for Session<'_> {
     fn drop(&mut self) {
@@ -472,14 +520,21 @@ macro_rules! channel_methods {
             self.0.status(code)
         }
         /// Отправить без потери старых сообщений; Full означает отсутствие места.
+        /// Disconnected означает, что пир ушёл, но не что его последние сообщения
+        /// прочитаны: дочитайте их через receive_into, пока и он не вернёт
+        /// Disconnected.
         pub fn try_send(&mut self, message: &[u8]) -> Result<()> {
             self.0.try_send(message)
         }
         /// Явно разрешить вытеснение старых сообщений; вернуть их количество.
+        /// Disconnected означает то же, что у try_send.
         pub fn send_overwriting(&mut self, message: &[u8]) -> Result<u32> {
             self.0.overwrite(message)
         }
         /// Прочитать кадр в буфер. BufferTooSmall сохраняет кадр для повтора.
+        /// Empty не доказывает, что пир на месте: его уход или смерть замечают
+        /// ожидания (wait_readable, wait_activity). Session, которая только
+        /// опрашивает receive_into и try_send, может не узнать об этом никогда.
         pub fn receive_into(&mut self, buffer: &mut [u8]) -> Result<usize> {
             self.0.receive(buffer)
         }

@@ -24,6 +24,7 @@ AccessDenied; `_free`, маяк присутствия и `_beacon_state` нео
 запускайте внутри PowerShell, чтобы списки разрядностей передавались массивами.
 
 Rust: все unit/integration/doctests, x86/x64 Debug/Release, Clippy и rustdoc.
+Отдельно, с `--ignored`: `-p xipc-sys --test build_script` и `--test panic_abort`.
 C: 42 native IPC suites, каждая в четырёх конфигурациях. Отдельно installed
 SDK consumers (C, C++, Rust ABI), CRT-free consumers и hosted ASan.
 

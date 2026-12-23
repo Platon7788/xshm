@@ -2,6 +2,7 @@
 use super::error::check;
 use super::{DisconnectReason, Error, MultiOptions, PrivateNamespace, Result, Wait};
 use std::ffi::CString;
+use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -39,7 +40,9 @@ impl MultiWake {
 /// не адресует нового клиента, занявшего тот же слот.
 #[derive(Debug, Clone)]
 pub struct MultiPeer {
-    owner: Arc<WakeState>,
+    /// Адрес отличает сервер от других. Не WakeState: из-за Mutex внутри clippy
+    /// предостерегал бы от peer как ключа HashMap.
+    owner: Arc<()>,
     slot: u32,
     generation: u64,
 }
@@ -57,6 +60,14 @@ impl PartialEq for MultiPeer {
     }
 }
 impl Eq for MultiPeer {}
+impl Hash for MultiPeer {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        // Те же поля, что в eq.
+        Arc::as_ptr(&self.owner).hash(state);
+        self.slot.hash(state);
+        self.generation.hash(state);
+    }
+}
 
 /// Событие диспетчера. Данные заимствованы из буфера вызывающего, а не сервера:
 /// пока они читаются, серверу можно отправить ответ.
@@ -80,7 +91,8 @@ pub enum MultiEvent<'buffer> {
     },
     /// Вызван межпоточный wake.
     Wake,
-    /// Ошибка слота либо порта; C-диспетчер остаётся пригоден к работе.
+    /// Не удалось взвести ожидание слота либо порта (None). Сессия и сервер
+    /// продолжают работу: ядро повторит через 100 мс.
     Fault { slot: Option<u32>, error: Error },
 }
 
@@ -100,6 +112,7 @@ struct Slot {
 pub struct MultiServer {
     ptr: NonNull<xipc_sys::Multi>,
     wake: Arc<WakeState>,
+    identity: Arc<()>,
     slots: Vec<Slot>,
     _namespace: Option<PrivateNamespace>,
     _owner_thread: PhantomData<Rc<()>>,
@@ -126,6 +139,7 @@ impl MultiServer {
         let server = Self {
             ptr,
             wake: Arc::new(WakeState(Mutex::new(Some(ptr)))),
+            identity: Arc::new(()),
             slots: (0..count).map(|_| Slot::default()).collect(),
             _namespace: options.channel.namespace,
             _owner_thread: PhantomData,
@@ -202,7 +216,7 @@ impl MultiServer {
                     return Err(Error::InvalidCoreResult);
                 }
                 let peer = MultiPeer {
-                    owner: self.wake.clone(),
+                    owner: self.identity.clone(),
                     slot: raw.slot,
                     generation: state.generation,
                 };
@@ -228,7 +242,7 @@ impl MultiServer {
         }
     }
     fn validate_peer(&self, peer: &MultiPeer) -> Result<u32> {
-        let valid = Arc::ptr_eq(&self.wake, &peer.owner)
+        let valid = Arc::ptr_eq(&self.identity, &peer.owner)
             && self
                 .slots
                 .get(peer.slot as usize)

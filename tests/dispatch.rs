@@ -272,3 +272,61 @@ fn dispatch_validates_rust_inputs_before_entering_c() {
         Err(Error::TimeoutTooLarge)
     ));
 }
+
+#[test]
+fn peers_work_as_keys_of_a_map() {
+    use std::collections::HashSet;
+    let lobby = name();
+    let mut opts = options();
+    opts.max_clients = 2;
+    let mut server = DispatchServer::bind(&lobby, opts).unwrap();
+    let mut buffer = vec![0; 65535];
+    let mut peers = HashSet::new();
+    let mut clients = Vec::new();
+    for _ in 0..2 {
+        let lobby = lobby.clone();
+        let connecting = std::thread::spawn(move || {
+            Client::connect_dispatch(&lobby, 1, "", DispatchClientOptions::default(), None)
+        });
+        let peer = match server.next_event(&mut buffer, finite()).unwrap() {
+            DispatchEvent::Connected { peer, .. } => peer,
+            event => panic!("ожидался Connect: {event:?}"),
+        };
+        clients.push(connecting.join().unwrap().unwrap());
+        assert!(peers.insert(peer.clone()));
+        assert!(!peers.insert(peer.clone()), "равные ключи — один хэш");
+        assert!(peers.contains(&peer));
+    }
+    assert_eq!(peers.len(), 2);
+}
+
+#[test]
+fn a_peer_does_not_address_the_same_slot_of_another_server() {
+    let serve = || {
+        let lobby = name();
+        let mut server = DispatchServer::bind(&lobby, options()).unwrap();
+        let connecting = std::thread::spawn(move || {
+            Client::connect_dispatch(&lobby, 1, "", DispatchClientOptions::default(), None).unwrap()
+        });
+        let mut buffer = vec![0; 65535];
+        let peer = match server.next_event(&mut buffer, finite()).unwrap() {
+            DispatchEvent::Connected { peer, .. } => peer,
+            event => panic!("ожидался Connect: {event:?}"),
+        };
+        (server, peer, connecting.join().unwrap().0)
+    };
+    let (mut server, own, mut client) = serve();
+    let (_other_server, foreign, _other_client) = serve();
+    assert_eq!(own.client_id(), foreign.client_id());
+    assert_ne!(own, foreign);
+    for result in [
+        server.try_send(&foreign, b"foreign"),
+        server.send_overwriting(&foreign, b"foreign"),
+        server.disconnect(&foreign),
+    ] {
+        assert!(matches!(result, Err(Error::Disconnected(_))), "{result:?}");
+    }
+    server.try_send(&own, b"own").unwrap();
+    let mut bytes = [0; 7];
+    assert_eq!(client.receive_into(&mut bytes).unwrap(), 3);
+}

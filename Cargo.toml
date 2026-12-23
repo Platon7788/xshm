@@ -24,10 +24,13 @@ crate-type = ["rlib"]
 thiserror = "2.0.21"
 xipc-sys = { path = "crates/xipc-sys" }
 
+[lints]
+workspace = true
+
 # Политика линтов живёт в манифесте (Cargo 1.74+), а не в атрибутах крейта:
-# так она распространяется на все таргеты (lib, tests) единообразно и видна
+# так она распространяется на оба крейта и все таргеты единообразно и видна
 # сразу при чтении манифеста.
-[lints.rust]
+[workspace.lints.rust]
 # В edition 2024 это дефолт, но `forbid` не даёт локально ослабить правило.
 unsafe_op_in_unsafe_fn = "forbid"
 missing_debug_implementations = "warn"
@@ -40,7 +43,7 @@ trivial_casts = "warn"
 let_underscore_drop = "warn"
 unnameable_types = "warn"
 
-[lints.clippy]
+[workspace.lints.clippy]
 # Правило проекта №3 (CLAUDE.md): у каждого unsafe -- обоснование. Теперь это
 # проверяет компилятор, а не ревьюер.
 undocumented_unsafe_blocks = "deny"

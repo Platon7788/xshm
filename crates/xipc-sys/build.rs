@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "паника скрипта сборки — это и есть сообщение об ошибке Cargo"
+)]
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -187,7 +191,7 @@ fn main() {
             compile.arg("--clean-first");
         }
         // Прерванная сборка могла оставить объекты с другими настройками.
-        let _ = fs::remove_file(&stamp);
+        let _absent = fs::remove_file(&stamp);
         run(&mut compile);
         fs::write(&stamp, settings).expect("OUT_DIR/c-core.settings");
         run(Command::new(&cmake)

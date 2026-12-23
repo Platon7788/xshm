@@ -6,6 +6,7 @@
 //! создаёт `build/abi.rs` из текста файла, поэтому здесь допустимы только
 //! известные ему формы: любая другая останавливает сборку.
 use std::ffi::{c_char, c_void};
+use std::marker::{PhantomData, PhantomPinned};
 
 /// Ожидание без срока.
 pub const INFINITE: u32 = 0xFFFF_FFFF;
@@ -88,11 +89,15 @@ pub mod ready {
     pub const WRITABLE: u32 = 2;
 }
 
+// Непрозрачные типы не Send, не Sync и не Unpin: потокобезопасность и адрес
+// знает только C. Права на другой поток объявляет владелец указателя в xshm.
+
 /// Непрозрачное соединение: его внутреннюю раскладку Rust не копирует.
 #[repr(C)]
 #[derive(Debug)]
 pub struct Conn {
     _private: [u8; 0],
+    _marker: PhantomData<(*mut u8, PhantomPinned)>,
 }
 
 /// Непрозрачное пространство имён, которым владеет C.
@@ -100,12 +105,14 @@ pub struct Conn {
 #[derive(Debug)]
 pub struct Namespace {
     _private: [u8; 0],
+    _marker: PhantomData<(*mut u8, PhantomPinned)>,
 }
 /// Непрозрачный маяк, которым владеет C.
 #[repr(C)]
 #[derive(Debug)]
 pub struct Beacon {
     _private: [u8; 0],
+    _marker: PhantomData<(*mut u8, PhantomPinned)>,
 }
 
 /// Непрозрачный многоклиентский сервер и заимствованное хранилище слотов.
@@ -113,22 +120,26 @@ pub struct Beacon {
 #[derive(Debug)]
 pub struct Multi {
     _private: [u8; 0],
+    _marker: PhantomData<(*mut u8, PhantomPinned)>,
 }
 #[repr(C)]
 #[derive(Debug)]
 pub struct MultiSlot {
     _private: [u8; 0],
+    _marker: PhantomData<(*mut u8, PhantomPinned)>,
 }
 /// Непрозрачный Dispatch-сервер и его заимствованные слоты.
 #[repr(C)]
 #[derive(Debug)]
 pub struct Dispatch {
     _private: [u8; 0],
+    _marker: PhantomData<(*mut u8, PhantomPinned)>,
 }
 #[repr(C)]
 #[derive(Debug)]
 pub struct DispatchSlot {
     _private: [u8; 0],
+    _marker: PhantomData<(*mut u8, PhantomPinned)>,
 }
 
 /// Декодированная регистрация; имя содержит name_len байт, включая возможные NUL.
@@ -249,9 +260,11 @@ pub struct ClientWaitOptions {
 include!(concat!(env!("OUT_DIR"), "/abi_layout.rs"));
 
 // SAFETY: сигнатуры и раскладки совпадают с public-заголовками xipc ABI 2:
-// при сборке каждое объявление ниже сверено компилятором C.
+// при сборке каждое объявление ниже сверено компилятором C. У `safe fn` нет
+// параметров, а значит, и предусловий: C возвращает значения по умолчанию либо
+// новый объект или NULL и не зависит от прежних вызовов.
 unsafe extern "C" {
-    pub fn xipc_client_wait_options_default() -> ClientWaitOptions;
+    pub safe fn xipc_client_wait_options_default() -> ClientWaitOptions;
     pub fn xipc_client_connect_wait(
         conn: *mut Conn,
         name: *const c_char,
@@ -276,8 +289,8 @@ unsafe extern "C" {
     pub fn xipc_conn_layout(conn: *const Conn) -> *const Layout;
     pub fn xipc_process_exit_open(pid: u32, handle: *mut *mut c_void) -> Status;
     pub fn xipc_process_exit_close(handle: *mut c_void);
-    pub fn xipc_dispatch_options_default() -> DispatchOptions;
-    pub fn xipc_dispatch_client_options_default() -> DispatchClientOptions;
+    pub safe fn xipc_dispatch_options_default() -> DispatchOptions;
+    pub safe fn xipc_dispatch_client_options_default() -> DispatchClientOptions;
     pub fn xipc_dispatch_server_alloc(count: u32, slots: *mut *mut DispatchSlot) -> *mut Dispatch;
     pub fn xipc_dispatch_server_free(server: *mut Dispatch);
     pub fn xipc_dispatch_server_start(
@@ -318,9 +331,9 @@ unsafe extern "C" {
         id: *mut u32,
         channel_name: *mut c_char,
     ) -> Status;
-    pub fn xipc_conn_alloc() -> *mut Conn;
+    pub safe fn xipc_conn_alloc() -> *mut Conn;
     pub fn xipc_conn_free(conn: *mut Conn);
-    pub fn xipc_channel_config_default() -> ChannelConfig;
+    pub safe fn xipc_channel_config_default() -> ChannelConfig;
     pub fn xipc_layout_validate(layout: *const Layout) -> Status;
     pub fn xipc_server_start(
         conn: *mut Conn,
@@ -354,7 +367,7 @@ unsafe extern "C" {
     pub fn xipc_peer_pid(conn: *const Conn) -> u32;
     pub fn xipc_conn_generation(conn: *const Conn) -> u32;
     pub fn xipc_conn_end_reason(conn: *const Conn) -> DisconnectReason;
-    pub fn xipc_namespace_alloc() -> *mut Namespace;
+    pub safe fn xipc_namespace_alloc() -> *mut Namespace;
     pub fn xipc_namespace_free(ns: *mut Namespace);
     pub fn xipc_namespace_open(
         ns: *mut Namespace,
@@ -363,7 +376,7 @@ unsafe extern "C" {
         security: *const Security,
     ) -> Status;
     pub fn xipc_lobby_exists(name: *const c_char, ns: *const Namespace) -> bool;
-    pub fn xipc_beacon_alloc() -> *mut Beacon;
+    pub safe fn xipc_beacon_alloc() -> *mut Beacon;
     pub fn xipc_beacon_free(beacon: *mut Beacon);
     pub fn xipc_beacon_open(
         beacon: *mut Beacon,
@@ -378,8 +391,8 @@ unsafe extern "C" {
     pub fn xipc_beacon_wait(beacon: *const Beacon, timeout: u32) -> Status;
     pub fn xipc_beacon_handle(beacon: *const Beacon) -> *mut c_void;
     pub fn xipc_wait_any(handles: *const *mut c_void, count: u32, timeout: u32) -> i32;
-    pub fn xipc_multi_options_default() -> MultiOptions;
-    pub fn xipc_multi_client_options_default() -> MultiClientOptions;
+    pub safe fn xipc_multi_options_default() -> MultiOptions;
+    pub safe fn xipc_multi_client_options_default() -> MultiClientOptions;
     pub fn xipc_multi_alloc(count: u32, slots: *mut *mut MultiSlot) -> *mut Multi;
     pub fn xipc_multi_free(server: *mut Multi);
     pub fn xipc_multi_start(

@@ -3,6 +3,11 @@
 //! Каждая сборка идёт в копии крейта внутри `target/abi-*`; рабочие файлы не
 //! меняются. Тесты долгие и нагружают машину, поэтому запускаются отдельно, с
 //! `XIPC_SOURCE_DIR`: `cargo test -p xipc-sys --test build_script -- --ignored`.
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "вспомогательные функции теста: паника и есть его провал"
+)]
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -82,8 +87,9 @@ impl Copy {
             copy(&manifest.join(part), &root.join("crate").join(part));
         }
         // Иначе cargo отнесёт копию к workspace, внутри которого лежит target.
+        // Манифест берёт линты у workspace, поэтому таблица нужна и копии.
         let manifest = root.join("crate/Cargo.toml");
-        let text = fs::read_to_string(&manifest).unwrap() + "\n[workspace]\n";
+        let text = fs::read_to_string(&manifest).unwrap() + "\n[workspace.lints]\n";
         fs::write(manifest, text).unwrap();
         Self {
             root,
@@ -156,9 +162,9 @@ impl Drop for Copy {
     /// Копия упавшей проверки остаётся для разбора.
     fn drop(&mut self) {
         if !std::thread::panicking() {
-            let _ = fs::remove_dir_all(&self.root);
+            let _busy = fs::remove_dir_all(&self.root);
             // Общий каталог прогона уходит с последней копией: непустой останется.
-            let _ = self.root.parent().map(fs::remove_dir);
+            let _shared = self.root.parent().map(fs::remove_dir);
         }
     }
 }
@@ -261,8 +267,8 @@ const MUTANTS: [Mutant; 15] = [
     (
         "extra-function",
         [
-            "    pub fn xipc_conn_alloc",
-            "    pub fn xipc_absent();\n    pub fn xipc_conn_alloc",
+            "    pub safe fn xipc_conn_alloc",
+            "    pub fn xipc_absent();\n    pub safe fn xipc_conn_alloc",
         ],
         "60",
         "xipc_absent: signature differs",
@@ -276,8 +282,8 @@ const MUTANTS: [Mutant; 15] = [
     (
         "unknown-line",
         [
-            "    pub fn xipc_conn_alloc",
-            "    #[cfg(any())]\n    pub fn xipc_conn_alloc",
+            "    pub safe fn xipc_conn_alloc",
+            "    #[cfg(any())]\n    pub safe fn xipc_conn_alloc",
         ],
         "59",
         "ожидалось `pub`, есть `#`",

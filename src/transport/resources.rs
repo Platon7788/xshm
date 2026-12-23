@@ -29,9 +29,7 @@ impl PrivateNamespace {
     pub fn open(boundary: &str, security: Security) -> Result<Self> {
         let boundary = CString::new(boundary)?;
         let raw_security = security.raw()?;
-        // SAFETY: C-аллокатор создаёт нулевой объект и не имеет предусловий.
-        let ptr =
-            NonNull::new(unsafe { xipc_sys::xipc_namespace_alloc() }).ok_or(Error::Allocation)?;
+        let ptr = NonNull::new(xipc_sys::xipc_namespace_alloc()).ok_or(Error::Allocation)?;
         let inner = NamespaceInner(ptr);
         // SAFETY: уникальный нулевой объект; строки/политика живут до возврата.
         // Alias диагностический и не участвует в идентичности NT-границы.
@@ -65,9 +63,7 @@ unsafe impl Send for BeaconInner {}
 unsafe impl Sync for BeaconInner {}
 impl BeaconInner {
     fn new(namespace: Option<PrivateNamespace>) -> Result<Self> {
-        // SAFETY: C-аллокатор без предусловий; результат принадлежит этому owner.
-        let ptr =
-            NonNull::new(unsafe { xipc_sys::xipc_beacon_alloc() }).ok_or(Error::Allocation)?;
+        let ptr = NonNull::new(xipc_sys::xipc_beacon_alloc()).ok_or(Error::Allocation)?;
         Ok(Self { ptr, namespace })
     }
 }

@@ -9,8 +9,5 @@ links = "xipc"
 build = "build.rs"
 description = "Низкоуровневый ABI единственного C-ядра xipc"
 
-[lints.rust]
-unsafe_op_in_unsafe_fn = "forbid"
-
-[lints.clippy]
-undocumented_unsafe_blocks = "deny"
+[lints]
+workspace = true

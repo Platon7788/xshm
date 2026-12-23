@@ -1,6 +1,12 @@
 //! Один C-владелец принимает данные, даже когда исходящее кольцо заполнено.
+#[path = "common/bomb.rs"]
+mod bomb;
 mod common;
+#[path = "common/segment.rs"]
+mod segment;
+use bomb::{Bomb, without_panic};
 use common::Deadline;
+use segment::Segment;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
@@ -594,85 +600,37 @@ fn overwriting_a_full_ring_keeps_the_writable_interest() {
     worker.stop().unwrap();
 }
 
-/// Отображение секции канала: порча кольца пиром воспроизводится по-настоящему.
-struct Segment(*mut std::ffi::c_void);
-#[link(name = "kernel32")]
-// SAFETY: стандартные Windows ABI-сигнатуры, только для этого теста.
-unsafe extern "system" {
-    fn OpenFileMappingW(access: u32, inherit: i32, name: *const u16) -> *mut std::ffi::c_void;
-    fn MapViewOfFile(
-        section: *mut std::ffi::c_void,
-        access: u32,
-        high: u32,
-        low: u32,
-        len: usize,
-    ) -> *mut std::ffi::c_void;
-    fn UnmapViewOfFile(view: *const std::ffi::c_void) -> i32;
-    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
-}
-impl Segment {
-    // Смещения из docs/xipc.md. Каждое сверяется с известным значением до
-    // порчи: ошибка в смещении — явный провал теста, а не чужая запись.
-    const MAGIC: usize = 0;
-    const VERSION: usize = 4;
-    /// Описатели колец: смещение, ёмкость, пределы числа и длины сообщений.
-    const S2C: usize = 72;
-    const C2S: usize = 88;
-    /// Поля заголовка кольца; данные начинаются через 64 байта от него.
-    const WRITE_POS: usize = 0;
-    const SPACE_WAITER: usize = 28;
-    /// Кадр с 4 байтами данных вместе с заголовком.
-    const FRAME: u32 = 16;
-    fn open(name: &str) -> Self {
-        const READ_WRITE: u32 = 6;
-        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
-        // SAFETY: имя завершено нулём и живёт до возврата.
-        let section = unsafe { OpenFileMappingW(READ_WRITE, 0, name.as_ptr()) };
-        assert!(!section.is_null());
-        // SAFETY: section только что открыт с этими правами.
-        let view = unsafe { MapViewOfFile(section, READ_WRITE, 0, 0, 0) };
-        // SAFETY: дескриптор больше не нужен, отображение держит секцию само.
-        unsafe { CloseHandle(section) };
-        assert!(!view.is_null());
-        Self(view)
-    }
-    fn word(&self, offset: usize) -> &AtomicU32 {
-        // SAFETY: смещения заголовков лежат внутри отображённой секции.
-        let word = unsafe { self.0.byte_add(offset) };
-        // SAFETY: слово выровнено на 4 и доступно, пока жив self; доступ атомарный.
-        unsafe { &*word.cast::<AtomicU32>() }
-    }
-    fn load(&self, offset: usize) -> u32 {
-        self.word(offset).load(Ordering::Acquire)
-    }
-    fn ring(&self, descriptor: usize, field: usize) -> &AtomicU32 {
-        self.word(self.load(descriptor) as usize + field)
-    }
-    /// Сегмент устроен так, как считает тест: до этого ring вызывать нельзя.
-    fn verify(&self, layout: &xshm::Layout) {
-        assert_eq!(self.load(Self::MAGIC), 0x5853_484D, "magic");
-        assert_eq!(self.load(Self::VERSION), 0x0002_0000, "version");
-        let c2s_offset = 128 + 64 + layout.s2c.capacity;
-        for (name, descriptor, offset, ring) in [
-            ("s2c", Self::S2C, 128, layout.s2c),
-            ("c2s", Self::C2S, c2s_offset, layout.c2s),
-        ] {
-            let actual = [0, 4, 8, 12].map(|field| self.load(descriptor + field));
-            let expected = [
-                offset,
-                ring.capacity,
-                ring.max_messages,
-                ring.max_message_size,
-            ];
-            assert_eq!(actual, expected, "описатель {name}");
-        }
+/// Поле заголовка кольца: сколько байт ждёт отправитель.
+const SPACE_WAITER: usize = 28;
+/// Кадр с 4 байтами данных вместе с заголовком.
+const FRAME: u32 = 16;
+
+/// Ядро публикует ожидающего места, когда worker уже спит с командой.
+fn wait_for_space_waiter(waiter: &AtomicU32) {
+    let started = std::time::Instant::now();
+    while waiter.load(Ordering::Acquire) == 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "SPACE_WAITER не опубликован: неверное смещение или worker не ждёт места"
+        );
+        std::thread::yield_now();
     }
 }
-impl Drop for Segment {
-    fn drop(&mut self) {
-        // SAFETY: адрес получен от MapViewOfFile, ссылок на него уже нет.
-        unsafe { UnmapViewOfFile(self.0) };
-    }
+
+#[test]
+fn stop_cancels_the_lossless_command_that_already_waits_for_space() {
+    let _deadline = Deadline::start();
+    let (name, mut server, connecting) = named_listener(1).unwrap();
+    let _session = server.accept(finite(), None).unwrap();
+    let mut client = connecting.join().unwrap().unwrap();
+    client.try_send(b"full").unwrap();
+    let segment = Segment::open(&name);
+    segment.verify(&client.layout().unwrap());
+    let mut worker = ClientWorker::spawn(client, QueueLimits::default(), |_, _| {}).unwrap();
+    let pending = worker.sender().submit_lossless(b"next").unwrap();
+    wait_for_space_waiter(segment.ring(Segment::C2S, SPACE_WAITER));
+    worker.stop().unwrap();
+    assert!(matches!(pending.wait(), Err(Error::WorkerStopped)));
 }
 
 /// Lossless-команда ждёт места, когда портится кольцо `descriptor`: она
@@ -684,7 +642,7 @@ fn corruption_while_lossless_waits(descriptor: usize) {
     client.try_send(b"full").unwrap();
     let segment = Segment::open(&name);
     segment.verify(&client.layout().unwrap());
-    let waiter = segment.ring(Segment::C2S, Segment::SPACE_WAITER);
+    let waiter = segment.ring(Segment::C2S, SPACE_WAITER);
     assert_eq!(waiter.load(Ordering::Acquire), 0, "места ещё никто не ждёт");
     let mut held = false;
     let (entered_tx, entered_rx) = mpsc::channel();
@@ -700,27 +658,18 @@ fn corruption_while_lossless_waits(descriptor: usize) {
                     gate.recv_timeout(Duration::from_secs(5)).unwrap();
                 }
             }
-            ClientEvent::Failed { error } => failed_tx.send(error).unwrap(),
+            ClientEvent::Failed { error } => {
+                failed_tx.send(error).unwrap();
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
             _ => {}
         },
     )
     .unwrap();
     let pending = worker.sender().submit_lossless(b"next").unwrap();
     let queued = worker.sender().submit_lossless(b"last").unwrap();
-    // Ядро публикует ожидающего места, когда worker уже спит с командой.
-    let started = std::time::Instant::now();
-    while waiter.load(Ordering::Acquire) == 0 {
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "SPACE_WAITER не опубликован: неверное смещение или worker не ждёт места"
-        );
-        std::thread::yield_now();
-    }
-    assert_eq!(
-        waiter.load(Ordering::Acquire),
-        Segment::FRAME,
-        "нужное место"
-    );
+    wait_for_space_waiter(waiter);
+    assert_eq!(waiter.load(Ordering::Acquire), FRAME, "нужное место");
     session.try_send(b"ping").unwrap();
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     // Прочитан один кадр из двух: позиции записи и чтения различимы.
@@ -730,7 +679,7 @@ fn corruption_while_lossless_waits(descriptor: usize) {
             segment
                 .ring(ring, Segment::WRITE_POS)
                 .load(Ordering::Acquire),
-            written * Segment::FRAME,
+            written * FRAME,
             "write_pos кольца {ring}"
         );
     }
@@ -745,8 +694,13 @@ fn corruption_while_lossless_waits(descriptor: usize) {
         matches!(&result, Err(Error::WorkerFailed(error)) if Arc::ptr_eq(error, &failed)),
         "{result:?}"
     );
-    // До этой команды очередь не дошла: её судьба — обычная отмена.
-    assert!(matches!(queued.wait(), Err(Error::WorkerStopped)));
+    // До этой команды очередь не дошла: её судьба — обычная отмена, и она
+    // известна уже обработчику Failed, который ещё не вернулся.
+    assert!(matches!(
+        queued.result_timeout(Duration::ZERO),
+        Err(Error::WorkerStopped)
+    ));
+    release.send(()).unwrap();
     assert!(
         matches!(worker.stop(), Err(Error::WorkerFailed(error)) if Arc::ptr_eq(&error, &failed))
     );
@@ -842,4 +796,288 @@ fn stop_requested_in_a_callback_ends_the_batch_of_queued_commands() {
         session.wait_readable(finite(), None),
         Err(Error::Disconnected(_))
     ));
+}
+
+#[test]
+fn stop_cancels_commands_the_worker_has_already_taken() {
+    let _deadline = Deadline::start();
+    let (mut server, connecting) = listener(8).unwrap();
+    let mut session = server.accept(finite(), None).unwrap();
+    let client = connecting.join().unwrap().unwrap();
+    let (release, gate) = mpsc::channel::<()>();
+    let mut worker =
+        ClientWorker::spawn(
+            client,
+            QueueLimits::default(),
+            move |sender, event| match event {
+                ClientEvent::Connected { .. } => {
+                    gate.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                ClientEvent::QueueAvailable => sender.request_stop().unwrap(),
+                _ => {}
+            },
+        )
+        .unwrap();
+    let sender = worker.sender();
+    let mut completions: Vec<_> = (0..4)
+        .map(|_| sender.submit_lossless(b"data").unwrap())
+        .collect();
+    release.send(()).unwrap();
+    completions.remove(0).wait().unwrap();
+    worker.stop().unwrap();
+    for completion in completions {
+        assert!(matches!(completion.wait(), Err(Error::WorkerStopped)));
+    }
+    let mut bytes = [0; 4];
+    assert_eq!(session.receive_into(&mut bytes).unwrap(), 4);
+    assert!(matches!(
+        session.receive_into(&mut bytes),
+        Err(Error::Empty | Error::Disconnected(_))
+    ));
+}
+
+/// Очередь длиннее пачки, а кольцо молчит: worker не должен уснуть с
+/// забранными, но не исполненными командами.
+#[test]
+fn a_queue_longer_than_the_batch_is_finished_without_other_events() {
+    let _deadline = Deadline::start();
+    let (mut server, connecting) = listener(200).unwrap();
+    let _session = server.accept(finite(), None).unwrap();
+    let client = connecting.join().unwrap().unwrap();
+    let (mut worker, _events, release) = gated_client(client);
+    let completions: Vec<_> = (0..100)
+        .map(|_| worker.sender().submit_try_send(b"data").unwrap())
+        .collect();
+    release.send(()).unwrap();
+    for completion in completions {
+        completion.wait_timeout(Duration::from_secs(5)).unwrap();
+    }
+    worker.stop().unwrap();
+}
+
+#[test]
+#[cfg(panic = "unwind")]
+fn a_panic_payload_that_panics_in_drop_does_not_escape_the_owner() {
+    let _deadline = Deadline::start();
+    let (name, mut server, connecting) = named_listener(8).unwrap();
+    let mut session = server.accept(finite(), None).unwrap();
+    let client = connecting.join().unwrap().unwrap();
+    let mut worker = ClientWorker::spawn(client, QueueLimits::default(), |_, event| {
+        if matches!(event, ClientEvent::Message { .. }) {
+            std::panic::panic_any(Bomb(2));
+        }
+    })
+    .unwrap();
+    session.try_send(b"boom").unwrap();
+    assert!(matches!(
+        session.wait_readable(finite(), None),
+        Err(Error::Disconnected(_))
+    ));
+    for _ in 0..2 {
+        assert!(
+            matches!(without_panic(|| worker.stop()), Err(Error::WorkerFailed(error)) if matches!(error.as_ref(), Error::WorkerPanicked))
+        );
+    }
+    drop(session);
+    // Паника до старта worker: ту же нагрузку получает spawn.
+    let connecting = std::thread::spawn(move || Client::connect(&name, finite(), None));
+    let _session = server.accept(finite(), None).unwrap();
+    let client = connecting.join().unwrap().unwrap();
+    xshm::set_thread_start_hook(Some(|| std::panic::panic_any(Bomb(2))));
+    let result = without_panic(|| ClientWorker::spawn(client, QueueLimits::default(), |_, _| {}));
+    xshm::set_thread_start_hook(None);
+    assert!(matches!(result, Err(Error::WorkerPanicked)));
+}
+
+#[test]
+fn invalid_limits_are_rejected_and_release_the_channel() {
+    let _deadline = Deadline::start();
+    let (name, mut server, connecting) = named_listener(8).unwrap();
+    let mut connecting = Some(connecting);
+    for (commands, bytes) in [(0, 1), (1, 0)] {
+        let connecting = connecting.take().unwrap_or_else(|| {
+            let name = name.clone();
+            std::thread::spawn(move || Client::connect(&name, finite(), None))
+        });
+        let mut session = server.accept(finite(), None).unwrap();
+        let client = connecting.join().unwrap().unwrap();
+        let result = ClientWorker::spawn(client, QueueLimits { commands, bytes }, |_, _| {});
+        assert!(matches!(result, Err(Error::InvalidConfig)));
+        assert!(matches!(
+            session.wait_readable(finite(), None),
+            Err(Error::Disconnected(_))
+        ));
+    }
+}
+
+#[test]
+fn completion_survives_a_timed_out_wait() {
+    let _deadline = Deadline::start();
+    let (mut server, connecting) = listener(1).unwrap();
+    let mut session = server.accept(finite(), None).unwrap();
+    let mut client = connecting.join().unwrap().unwrap();
+    client.try_send(b"full").unwrap();
+    let (own_tx, own_rx) = mpsc::channel();
+    let mut worker = ClientWorker::spawn(client, QueueLimits::default(), move |sender, event| {
+        if let ClientEvent::Connected { .. } = event {
+            let own = sender.submit_lossless(b"next").unwrap();
+            assert!(matches!(
+                own.result_timeout(Duration::ZERO),
+                Err(Error::WouldDeadlock)
+            ));
+            own_tx.send(own).unwrap();
+        }
+    })
+    .unwrap();
+    let completion = own_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    for _ in 0..2 {
+        assert_eq!(completion.result_timeout(Duration::ZERO).unwrap(), None);
+    }
+    let mut bytes = [0; 4];
+    assert_eq!(session.receive_into(&mut bytes).unwrap(), 4);
+    assert_eq!(
+        completion.result_timeout(Duration::from_secs(5)).unwrap(),
+        Some(())
+    );
+    let refused = worker.sender().submit_try_send(b"lost").unwrap();
+    assert!(matches!(
+        refused.result_timeout(Duration::from_secs(5)),
+        Err(Error::Full)
+    ));
+    let cancelled = worker.sender().submit_lossless(b"late").unwrap();
+    worker.stop().unwrap();
+    assert!(matches!(
+        cancelled.result_timeout(Duration::from_secs(5)),
+        Err(Error::WorkerStopped)
+    ));
+}
+
+/// Остановка, когда четыре отправителя не прекращают ставить команды, а пир —
+/// присылать кадры. Подтверждённое доставлено, у каждой команды есть исход.
+#[test]
+fn stop_under_load_leaves_no_command_without_an_outcome() {
+    let _deadline = Deadline::start();
+    let (mut server, connecting) = listener(16).unwrap();
+    let mut session = server.accept(finite(), None).unwrap();
+    let client = connecting.join().unwrap().unwrap();
+    let (busy_tx, busy) = mpsc::channel();
+    let mut frames = 0;
+    let mut worker = ClientWorker::spawn(
+        client,
+        QueueLimits {
+            commands: 64,
+            bytes: 4096,
+        },
+        move |_, event| {
+            if let ClientEvent::Message { .. } = event {
+                frames += 1;
+                if frames == 200 {
+                    busy_tx.send(()).unwrap();
+                }
+            }
+        },
+    )
+    .unwrap();
+    let (served_tx, served) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let peer = scope.spawn(move || {
+            let mut bytes = [0; 1024];
+            let mut received = 0;
+            loop {
+                match session.try_send(b"load") {
+                    Ok(()) | Err(Error::Full | Error::Disconnected(_)) => {}
+                    Err(error) => panic!("{error:?}"),
+                }
+                match session.receive_into(&mut bytes) {
+                    Ok(_) => {
+                        received += 1;
+                        if received == 50 {
+                            served_tx.send(()).unwrap();
+                        }
+                    }
+                    // Уход клиента Session замечает только в ожидании.
+                    Err(Error::Empty) => match session.wait_readable(finite(), None) {
+                        Ok(()) => {}
+                        Err(Error::Disconnected(_)) => break received,
+                        Err(error) => panic!("{error:?}"),
+                    },
+                    Err(Error::Disconnected(_)) => break received,
+                    Err(error) => panic!("{error:?}"),
+                }
+            }
+        });
+        let senders: Vec<_> = (0..4)
+            .map(|_| {
+                let sender = worker.sender();
+                scope.spawn(move || {
+                    let mut accepted = Vec::new();
+                    loop {
+                        match sender.submit_lossless(b"data") {
+                            Ok(completion) => accepted.push(completion),
+                            Err(Error::Full) => std::thread::yield_now(),
+                            Err(Error::WorkerStopped) => break accepted,
+                            Err(error) => panic!("{error:?}"),
+                        }
+                    }
+                })
+            })
+            .collect();
+        for event in [&busy, &served] {
+            event.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+        worker.stop().unwrap();
+        let mut delivered = 0;
+        for sender in senders {
+            for completion in sender.join().unwrap() {
+                match completion.result_timeout(Duration::ZERO) {
+                    Ok(Some(())) => delivered += 1,
+                    Err(Error::WorkerStopped) => {}
+                    other => panic!("после stop исход известен: {other:?}"),
+                }
+            }
+        }
+        assert_eq!(peer.join().unwrap(), delivered);
+    });
+}
+
+#[test]
+fn taken_commands_are_cancelled_before_the_disconnect_is_reported() {
+    let _deadline = Deadline::start();
+    let (mut server, connecting) = listener(1).unwrap();
+    let session = server.accept(finite(), None).unwrap();
+    let mut client = connecting.join().unwrap().unwrap();
+    client.try_send(b"full").unwrap();
+    let (start, started) = mpsc::channel::<()>();
+    let (ended_tx, ended) = mpsc::channel();
+    let (release, gate) = mpsc::channel::<()>();
+    let mut worker = ClientWorker::spawn(
+        client,
+        QueueLimits::default(),
+        move |_, event| match event {
+            // Все команды окажутся в одной забранной пачке.
+            ClientEvent::Connected { .. } => {
+                started.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            ClientEvent::Disconnected { .. } => {
+                ended_tx.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            _ => {}
+        },
+    )
+    .unwrap();
+    let completions = [(); 3].map(|()| worker.sender().submit_lossless(b"next").unwrap());
+    start.send(()).unwrap();
+    drop(session);
+    ended.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Обработчик ещё не вернулся, а исход каждой команды уже известен.
+    for completion in &completions {
+        let outcome = completion.result_timeout(Duration::ZERO);
+        assert!(
+            matches!(outcome, Err(Error::WorkerStopped | Error::Disconnected(_))),
+            "{outcome:?}"
+        );
+    }
+    release.send(()).unwrap();
+    worker.stop().unwrap();
 }
