@@ -122,6 +122,12 @@ pub enum DispatchEvent<'buffer> {
         client_id: Option<u32>,
         error: Error,
     },
+    /// Неустранимая ошибка цикла [`DispatchWorker`](super::DispatchWorker):
+    /// последнее событие обработчика, приходит ровно один раз. Очередь и
+    /// C-сервер уже закрыты, клиенты отключены без отдельных Disconnected.
+    /// Ту же ошибку вернёт stop. `next_event` это событие не выдаёт, он
+    /// возвращает ошибку сам.
+    Failed { error: Arc<Error> },
 }
 
 type Admit = dyn FnMut(&Registration) -> bool;
