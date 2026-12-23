@@ -6,6 +6,7 @@ use std::ffi::CString;
 use std::marker::PhantomData;
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle};
 use std::ptr::NonNull;
+use xipc_sys::{ready, status};
 
 #[derive(Debug)]
 struct Owned {
@@ -43,16 +44,19 @@ impl Owned {
                 &raw mut reason,
             )
         };
-        if code == 14 {
+        if code == status::NOT_CONNECTED {
             return Err(Error::Disconnected(reason.into()));
         }
         self.status(code)?;
-        if ready == 0 || ready & !3 != 0 || (pending == 0 && ready & 2 != 0) {
+        if ready == 0
+            || ready & !(ready::READABLE | ready::WRITABLE) != 0
+            || (pending == 0 && ready & ready::WRITABLE != 0)
+        {
             return Err(Error::InvalidCoreResult);
         }
         Ok(super::Readiness {
-            readable: ready & 1 != 0,
-            writable: ready & 2 != 0,
+            readable: ready & ready::READABLE != 0,
+            writable: ready & ready::WRITABLE != 0,
         })
     }
     fn new(namespace: Option<PrivateNamespace>) -> Result<Self> {
@@ -65,10 +69,7 @@ impl Owned {
         })
     }
     fn status(&mut self, code: i32) -> Result<()> {
-        if code == 14 || code == 15 {
-            if code == 15 {
-                return Err(Error::Disconnected(super::DisconnectReason::PeerDied));
-            }
+        if code == status::NOT_CONNECTED {
             // SAFETY: живое эксклюзивно принадлежащее нам C-соединение.
             let reason = unsafe { xipc_sys::xipc_conn_end_reason(self.ptr.as_ptr()) };
             return Err(Error::Disconnected(reason.into()));
@@ -110,7 +111,7 @@ impl Owned {
                 &raw mut len,
             )
         };
-        if code == 20 {
+        if code == status::BUFFER_TOO_SMALL {
             return Err(Error::BufferTooSmall {
                 required: len as usize,
             });
@@ -135,7 +136,7 @@ impl Owned {
                 &raw mut reason,
             )
         };
-        if code == 14 {
+        if code == status::NOT_CONNECTED {
             return Err(Error::Disconnected(reason.into()));
         }
         self.status(code)

@@ -3,12 +3,12 @@ use super::error::check;
 use super::{DisconnectReason, DispatchOptions, Error, PrivateNamespace, Result, Wait};
 use std::collections::BTreeMap;
 use std::ffi::{CString, c_void};
-use std::fmt;
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use xipc_sys::event;
 
 /// Данные регистрации: PID заявлен пиром, а не является аутентификацией.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,16 +143,9 @@ struct Admission {
     server: NonNull<xipc_sys::Dispatch>,
     failure: Option<CallbackFailure>,
 }
-impl fmt::Debug for Admission {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Admission")
-            .field("failure", &self.failure)
-            .finish_non_exhaustive()
-    }
-}
 unsafe extern "C" fn admit(ctx: *mut c_void, reg: *const xipc_sys::Registration) -> bool {
-    // SAFETY: C хранит указатель на неподвижный Box<Admission> и вызывает его
-    // только синхронно внутри next владельца. Rust не обращается к Box в это время.
+    // SAFETY: C хранит указатель на неподвижную аллокацию Admission и вызывает
+    // его только синхронно внутри next владельца; Rust её тогда не читает.
     let admission = unsafe { &mut *ctx.cast::<Admission>() };
     if admission.failure.is_some() {
         return false;
@@ -192,7 +185,9 @@ pub struct DispatchServer {
     wake: Arc<WakeState>,
     active: BTreeMap<u32, ActiveSession>,
     generation: u64,
-    admission: Option<Box<Admission>>,
+    // Сырой владелец, а не Box: тот же указатель хранит C, и доступ через Box
+    // между вызовами next нарушал бы его исключительность. Освобождает Drop.
+    admission: Option<NonNull<Admission>>,
     _namespace: Option<PrivateNamespace>,
     _owner_thread: PhantomData<Rc<()>>,
 }
@@ -247,26 +242,26 @@ impl DispatchServer {
         let ptr =
             NonNull::new(unsafe { xipc_sys::xipc_dispatch_server_alloc(count, &raw mut slots) })
                 .ok_or(Error::Allocation)?;
-        let mut server = Self {
+        let server = Self {
             ptr,
             wake: Arc::new(WakeState(Mutex::new(Some(ptr)))),
             active: BTreeMap::new(),
             generation: 0,
             admission: callback.map(|callback| {
-                Box::new(Admission {
+                NonNull::from(Box::leak(Box::new(Admission {
                     callback,
                     server: ptr,
                     failure: None,
-                })
+                })))
             }),
             _namespace: options.channel.namespace,
             _owner_thread: PhantomData,
         };
-        if let Some(admission) = &mut server.admission {
+        if let Some(admission) = server.admission {
             raw.admit = Some(admit);
-            raw.admit_ctx = std::ptr::from_mut(admission.as_mut()).cast();
+            raw.admit_ctx = admission.as_ptr().cast();
         }
-        // SAFETY: единая неподвижная аллокация server+slots; namespace и Box
+        // SAFETY: единая неподвижная аллокация server+slots; namespace и
         // admission удерживаются server до завершения C free. Start не вызывает admit.
         check(unsafe {
             xipc_sys::xipc_dispatch_server_start(
@@ -284,7 +279,9 @@ impl DispatchServer {
         DispatchWake(self.wake.clone())
     }
     fn callback_result(&self) -> Result<()> {
-        match self.admission.as_ref().and_then(|a| a.failure) {
+        // SAFETY: аллокацию освобождает только Drop; C обращается к ней лишь
+        // внутри next, который с этим чтением не пересекается (один поток).
+        match self.admission.and_then(|a| unsafe { a.as_ref() }.failure) {
             Some(failure) => Err(failure.error()),
             None => Ok(()),
         }
@@ -321,17 +318,17 @@ impl DispatchServer {
         self.callback_result()?;
         check(code)?;
         match raw.kind {
-            0 => Ok(DispatchEvent::Timeout),
-            4 => Ok(DispatchEvent::Wake),
-            5 => Ok(DispatchEvent::Fault {
+            event::TIMEOUT => Ok(DispatchEvent::Timeout),
+            event::WAKE => Ok(DispatchEvent::Wake),
+            event::ERROR => Ok(DispatchEvent::Fault {
                 client_id: (raw.client_id != 0).then_some(raw.client_id),
                 error: check(raw.error).err().ok_or(Error::InvalidCoreResult)?,
             }),
-            1..=3 => {
+            event::CONNECT | event::MESSAGE | event::DISCONNECT => {
                 if raw.client_id == 0 || raw.reg.is_null() {
                     return Err(Error::InvalidCoreResult);
                 }
-                if raw.kind == 1 {
+                if raw.kind == event::CONNECT {
                     if self.active.contains_key(&raw.client_id) {
                         return Err(Error::InvalidCoreResult);
                     }
@@ -361,8 +358,8 @@ impl DispatchServer {
                     generation: active.generation,
                 };
                 match raw.kind {
-                    1 => Ok(DispatchEvent::Connected { peer, registration }),
-                    2 => Ok(DispatchEvent::Message {
+                    event::CONNECT => Ok(DispatchEvent::Connected { peer, registration }),
+                    event::MESSAGE => Ok(DispatchEvent::Message {
                         peer,
                         registration,
                         data: buffer
@@ -395,19 +392,12 @@ impl DispatchServer {
             Err(Error::Disconnected(DisconnectReason::Unknown))
         }
     }
-    const fn status(code: i32) -> Result<()> {
-        if code == 14 {
-            Err(Error::Disconnected(DisconnectReason::Unknown))
-        } else {
-            check(code)
-        }
-    }
     /// Отправить конкретной сессии без вытеснения предыдущих сообщений.
     pub fn try_send(&mut self, peer: &DispatchPeer, data: &[u8]) -> Result<()> {
         let id = self.validate_peer(peer)?;
         let len = u32::try_from(data.len()).map_err(|_| Error::LengthTooLarge)?;
         // SAFETY: уникальный owner-thread, проверенная сессия и живой срез.
-        Self::status(unsafe {
+        check(unsafe {
             xipc_sys::xipc_dispatch_try_send(self.ptr.as_ptr(), id, data.as_ptr().cast(), len)
         })
     }
@@ -416,7 +406,7 @@ impl DispatchServer {
         let id = self.validate_peer(peer)?;
         let len = u32::try_from(data.len()).map_err(|_| Error::LengthTooLarge)?;
         // SAFETY: те же гарантии сессии и времени жизни, что у try_send.
-        Self::status(unsafe {
+        check(unsafe {
             xipc_sys::xipc_dispatch_send(self.ptr.as_ptr(), id, data.as_ptr().cast(), len)
         })
     }
@@ -424,7 +414,7 @@ impl DispatchServer {
     pub fn disconnect(&mut self, peer: &DispatchPeer) -> Result<()> {
         let id = self.validate_peer(peer)?;
         // SAFETY: уникальный owner-thread и проверенный идентификатор сессии.
-        Self::status(unsafe { xipc_sys::xipc_dispatch_disconnect_client(self.ptr.as_ptr(), id) })
+        check(unsafe { xipc_sys::xipc_dispatch_disconnect_client(self.ptr.as_ptr(), id) })
     }
 }
 impl Drop for DispatchServer {
@@ -438,6 +428,12 @@ impl Drop for DispatchServer {
         // SAFETY: владелец закрывает C до namespace/callback. Mutex исключает
         // незавершённые wake; &mut self исключает пересечение с next и callback.
         unsafe { xipc_sys::xipc_dispatch_server_free(self.ptr.as_ptr()) };
+        drop(guard);
+        if let Some(admission) = self.admission.take() {
+            // SAFETY: указатель из Box::leak, C уже освобождён и его не вызовет;
+            // take исключает повторное освобождение.
+            drop(unsafe { Box::from_raw(admission.as_ptr()) });
+        }
     }
 }
 

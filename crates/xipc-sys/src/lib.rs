@@ -2,6 +2,58 @@
 //! Все вызовы одного соединения обязаны быть последовательными.
 use std::ffi::{c_char, c_void};
 
+/// Коды `xipc_status`; каждое значение сверено с C в native/abi_check.c.
+pub mod status {
+    pub const OK: i32 = 0;
+    pub const INVALID_ARG: i32 = 1;
+    pub const INVALID_CONFIG: i32 = 2;
+    pub const NAME_TOO_LONG: i32 = 3;
+    pub const TIMEOUT: i32 = 4;
+    pub const CANCELLED: i32 = 5;
+    pub const NOT_FOUND: i32 = 6;
+    pub const NAME_COLLISION: i32 = 7;
+    pub const ACCESS_DENIED: i32 = 8;
+    pub const NOT_READY: i32 = 9;
+    pub const VERSION_MISMATCH: i32 = 10;
+    pub const CORRUPTED: i32 = 11;
+    pub const ALREADY_CONNECTED: i32 = 12;
+    pub const HANDSHAKE_FAILED: i32 = 13;
+    pub const NOT_CONNECTED: i32 = 14;
+    pub const PEER_DIED: i32 = 15;
+    pub const QUEUE_FULL: i32 = 16;
+    pub const QUEUE_EMPTY: i32 = 17;
+    pub const MESSAGE_TOO_SMALL: i32 = 18;
+    pub const MESSAGE_TOO_LARGE: i32 = 19;
+    pub const BUFFER_TOO_SMALL: i32 = 20;
+    pub const NO_FREE_SLOT: i32 = 21;
+    pub const REJECTED: i32 = 22;
+    pub const OBJECT_TYPE_MISMATCH: i32 = 23;
+    pub const NT: i32 = 24;
+    pub const NO_MEMORY: i32 = 25;
+}
+/// Причины `xipc_disconnect_reason`.
+pub mod reason {
+    pub const NONE: i32 = 0;
+    pub const GRACEFUL: i32 = 1;
+    pub const PEER_DIED: i32 = 2;
+    pub const LOCAL: i32 = 3;
+    pub const ERROR: i32 = 4;
+}
+/// Виды событий `xipc_multi_event` и `xipc_dispatch_event` (значения совпадают).
+pub mod event {
+    pub const TIMEOUT: i32 = 0;
+    pub const CONNECT: i32 = 1;
+    pub const MESSAGE: i32 = 2;
+    pub const DISCONNECT: i32 = 3;
+    pub const WAKE: i32 = 4;
+    pub const ERROR: i32 = 5;
+}
+/// Маска готовности `xipc_wait_activity`.
+pub mod ready {
+    pub const READABLE: u32 = 1;
+    pub const WRITABLE: u32 = 2;
+}
+
 /// Непрозрачное соединение: его внутреннюю раскладку Rust не копирует.
 #[repr(C)]
 #[derive(Debug)]

@@ -6,6 +6,7 @@ use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
+use xipc_sys::event;
 
 #[derive(Debug)]
 struct WakeState(Mutex<Option<NonNull<xipc_sys::Multi>>>);
@@ -157,7 +158,7 @@ impl MultiServer {
     ) -> Result<MultiEvent<'buffer>> {
         let cap = u32::try_from(buffer.len()).map_err(|_| Error::LengthTooLarge)?;
         let ms = wait.milliseconds()?;
-        let mut event = xipc_sys::MultiEvent::default();
+        let mut raw = xipc_sys::MultiEvent::default();
         // SAFETY: owner-thread и &mut self исключают конкурирующие операции,
         // кроме разрешённого wake. C копирует не более cap байт в buffer.
         check(unsafe {
@@ -166,29 +167,29 @@ impl MultiServer {
                 buffer.as_mut_ptr().cast(),
                 cap,
                 ms,
-                &raw mut event,
+                &raw mut raw,
             )
         })?;
-        match event.kind {
-            0 => Ok(MultiEvent::Timeout),
-            4 => Ok(MultiEvent::Wake),
-            5 => Ok(MultiEvent::Fault {
-                slot: if event.slot == u32::MAX {
+        match raw.kind {
+            event::TIMEOUT => Ok(MultiEvent::Timeout),
+            event::WAKE => Ok(MultiEvent::Wake),
+            event::ERROR => Ok(MultiEvent::Fault {
+                slot: if raw.slot == u32::MAX {
                     None
                 } else {
-                    if event.slot as usize >= self.slots.len() {
+                    if raw.slot as usize >= self.slots.len() {
                         return Err(Error::InvalidCoreResult);
                     }
-                    Some(event.slot)
+                    Some(raw.slot)
                 },
-                error: check(event.error).err().ok_or(Error::InvalidCoreResult)?,
+                error: check(raw.error).err().ok_or(Error::InvalidCoreResult)?,
             }),
-            1..=3 => {
+            event::CONNECT | event::MESSAGE | event::DISCONNECT => {
                 let state = self
                     .slots
-                    .get_mut(event.slot as usize)
+                    .get_mut(raw.slot as usize)
                     .ok_or(Error::InvalidCoreResult)?;
-                if event.kind == 1 {
+                if raw.kind == event::CONNECT {
                     if state.active {
                         return Err(Error::InvalidCoreResult);
                     }
@@ -202,14 +203,14 @@ impl MultiServer {
                 }
                 let peer = MultiPeer {
                     owner: self.wake.clone(),
-                    slot: event.slot,
+                    slot: raw.slot,
                     generation: state.generation,
                 };
-                match event.kind {
-                    1 => Ok(MultiEvent::Connected(peer)),
-                    2 => {
+                match raw.kind {
+                    event::CONNECT => Ok(MultiEvent::Connected(peer)),
+                    event::MESSAGE => {
                         let data = buffer
-                            .get(..event.len as usize)
+                            .get(..raw.len as usize)
                             .ok_or(Error::InvalidCoreResult)?;
                         Ok(MultiEvent::Message { peer, data })
                     }
@@ -217,8 +218,8 @@ impl MultiServer {
                         state.active = false;
                         Ok(MultiEvent::Disconnected {
                             peer,
-                            reason: event.reason.into(),
-                            error: check(event.error).err(),
+                            reason: raw.reason.into(),
+                            error: check(raw.error).err(),
                         })
                     }
                 }
@@ -238,19 +239,12 @@ impl MultiServer {
             Err(Error::Disconnected(DisconnectReason::Unknown))
         }
     }
-    const fn status(code: i32) -> Result<()> {
-        if code == 14 {
-            Err(Error::Disconnected(DisconnectReason::Unknown))
-        } else {
-            check(code)
-        }
-    }
     /// Отправить без вытеснения старых сообщений. Full не теряет данные.
     pub fn try_send(&mut self, peer: &MultiPeer, data: &[u8]) -> Result<()> {
         let slot = self.validate_peer(peer)?;
         let len = u32::try_from(data.len()).map_err(|_| Error::LengthTooLarge)?;
         // SAFETY: peer проверен, уникальный owner-thread, срез живёт весь вызов.
-        Self::status(unsafe {
+        check(unsafe {
             xipc_sys::xipc_multi_try_send(self.ptr.as_ptr(), slot, data.as_ptr().cast(), len)
         })
     }
@@ -259,7 +253,7 @@ impl MultiServer {
         let slot = self.validate_peer(peer)?;
         let len = u32::try_from(data.len()).map_err(|_| Error::LengthTooLarge)?;
         // SAFETY: те же гарантии владения и времени жизни, что у try_send.
-        Self::status(unsafe {
+        check(unsafe {
             xipc_sys::xipc_multi_send(self.ptr.as_ptr(), slot, data.as_ptr().cast(), len)
         })
     }
@@ -267,7 +261,7 @@ impl MultiServer {
     pub fn disconnect(&mut self, peer: &MultiPeer) -> Result<()> {
         let slot = self.validate_peer(peer)?;
         // SAFETY: owner-thread, уникальный сервер и проверенная сессия.
-        Self::status(unsafe { xipc_sys::xipc_multi_disconnect_client(self.ptr.as_ptr(), slot) })
+        check(unsafe { xipc_sys::xipc_multi_disconnect_client(self.ptr.as_ptr(), slot) })
     }
 }
 impl Drop for MultiServer {

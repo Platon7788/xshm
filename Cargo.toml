@@ -2,7 +2,7 @@
 name = "xshm"
 version = "1.1.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 description = "Safe Rust IPC over the shared xipc C core for Windows"
 authors = ["Platon"]
 license = "MIT"
@@ -32,7 +32,7 @@ xipc-sys = { path = "crates/xipc-sys" }
 unsafe_op_in_unsafe_fn = "forbid"
 missing_debug_implementations = "warn"
 unused_qualifications = "warn"
-# Rust 1.99 (исследование 2026-10-16): `&raw` вместо `&x as *const _`,
+# Начиная с Rust 1.99 (исследование 2026-10-16): `&raw` вместо `&x as *const _`,
 # никаких лишних `as`, паника join-а worker-а не теряется в `let _ =`,
 # pub-типы в сигнатурах реэкспортированы или `pub(crate)`.
 raw_borrows_via_references = "warn"

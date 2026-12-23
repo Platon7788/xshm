@@ -291,10 +291,13 @@ fn worker_preserves_admission_failure_and_stops_without_extra_callbacks() {
         |_, _| panic!("событий быть не должно"),
     )
     .unwrap();
+    let sender = worker.sender();
+    assert!(!sender.is_stopped());
     assert!(matches!(connect(&lobby), Err(Error::Rejected)));
     assert!(
         matches!(worker.stop(), Err(Error::WorkerFailed(error)) if matches!(error.as_ref(), Error::AdmissionPanicked))
     );
+    assert!(sender.is_stopped());
 }
 
 #[test]

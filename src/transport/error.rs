@@ -1,4 +1,5 @@
 //! Ошибки Rust-границы и C-ядра, без преобразования чужого enum через transmute.
+use xipc_sys::{reason, status};
 
 /// Результат безопасного интерфейса.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -21,10 +22,10 @@ pub enum DisconnectReason {
 impl From<i32> for DisconnectReason {
     fn from(value: i32) -> Self {
         match value {
-            1 => Self::Graceful,
-            2 => Self::PeerDied,
-            3 => Self::Local,
-            4 => Self::Error,
+            reason::GRACEFUL => Self::Graceful,
+            reason::PEER_DIED => Self::PeerDied,
+            reason::LOCAL => Self::Local,
+            reason::ERROR => Self::Error,
             _ => Self::Unknown,
         }
     }
@@ -146,31 +147,52 @@ pub enum Error {
     Core(i32),
 }
 
-pub(super) const fn check(status: i32) -> Result<()> {
-    match status {
-        0 => Ok(()),
-        1 => Err(Error::InvalidArgument),
-        2 => Err(Error::InvalidConfig),
-        3 => Err(Error::NameTooLong),
-        4 => Err(Error::Timeout),
-        5 => Err(Error::Cancelled),
-        6 => Err(Error::NotFound),
-        7 => Err(Error::NameCollision),
-        8 => Err(Error::AccessDenied),
-        9 => Err(Error::NotReady),
-        10 => Err(Error::VersionMismatch),
-        11 => Err(Error::Corrupted),
-        12 => Err(Error::Busy),
-        13 => Err(Error::HandshakeFailed),
-        16 => Err(Error::Full),
-        17 => Err(Error::Empty),
-        18 => Err(Error::MessageTooSmall),
-        19 => Err(Error::MessageTooLarge),
-        21 => Err(Error::NoFreeSlot),
-        22 => Err(Error::Rejected),
-        23 => Err(Error::ObjectTypeMismatch),
-        24 => Err(Error::KernelCall),
-        25 => Err(Error::Allocation),
+/// BUFFER_TOO_SMALL здесь остаётся Core: необходимый размер знает только recv.
+pub(super) const fn check(code: i32) -> Result<()> {
+    match code {
+        status::OK => Ok(()),
+        status::INVALID_ARG => Err(Error::InvalidArgument),
+        status::INVALID_CONFIG => Err(Error::InvalidConfig),
+        status::NAME_TOO_LONG => Err(Error::NameTooLong),
+        status::TIMEOUT => Err(Error::Timeout),
+        status::CANCELLED => Err(Error::Cancelled),
+        status::NOT_FOUND => Err(Error::NotFound),
+        status::NAME_COLLISION => Err(Error::NameCollision),
+        status::ACCESS_DENIED => Err(Error::AccessDenied),
+        status::NOT_READY => Err(Error::NotReady),
+        status::VERSION_MISMATCH => Err(Error::VersionMismatch),
+        status::CORRUPTED => Err(Error::Corrupted),
+        status::ALREADY_CONNECTED => Err(Error::Busy),
+        status::HANDSHAKE_FAILED => Err(Error::HandshakeFailed),
+        status::NOT_CONNECTED => Err(Error::Disconnected(DisconnectReason::Unknown)),
+        status::PEER_DIED => Err(Error::Disconnected(DisconnectReason::PeerDied)),
+        status::QUEUE_FULL => Err(Error::Full),
+        status::QUEUE_EMPTY => Err(Error::Empty),
+        status::MESSAGE_TOO_SMALL => Err(Error::MessageTooSmall),
+        status::MESSAGE_TOO_LARGE => Err(Error::MessageTooLarge),
+        status::NO_FREE_SLOT => Err(Error::NoFreeSlot),
+        status::REJECTED => Err(Error::Rejected),
+        status::OBJECT_TYPE_MISMATCH => Err(Error::ObjectTypeMismatch),
+        status::NT => Err(Error::KernelCall),
+        status::NO_MEMORY => Err(Error::Allocation),
         code => Err(Error::Core(code)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn every_core_status_is_classified() {
+        assert!(check(status::OK).is_ok());
+        for code in status::INVALID_ARG..=status::NO_MEMORY {
+            let raw = matches!(check(code), Err(Error::Core(_)));
+            assert_eq!(raw, code == status::BUFFER_TOO_SMALL, "код {code}");
+        }
+        assert!(matches!(
+            check(status::PEER_DIED),
+            Err(Error::Disconnected(DisconnectReason::PeerDied))
+        ));
+        assert!(matches!(check(26), Err(Error::Core(26))));
     }
 }

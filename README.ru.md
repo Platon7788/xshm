@@ -10,12 +10,12 @@ C/C++, Rust и prof-shm используют одну реализацию тр�
 
 GitHub CI не используется; сборки и проверки выпуска выполняются локально.
 
-Windows MSVC x86/x64, Rust 1.99+, CMake 4 и инструменты MSVC C/C++.
+Windows MSVC x86/x64, Rust 1.100+, CMake 4 и инструменты MSVC C/C++.
 Выберите один источник C-библиотеки:
 
 ```powershell
 $env:XIPC_SOURCE_DIR = 'D:/GitHub/VsProjects/xhook/ipc'
-cargo test --workspace -- --test-threads=1
+cargo test --workspace
 ```
 
 Либо задайте `XIPC_SDK_PREFIX` на установленный hosted Release SDK xipc 2.2+,

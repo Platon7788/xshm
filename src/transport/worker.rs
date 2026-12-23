@@ -261,6 +261,11 @@ impl DispatchSender {
     pub fn request_stop(&self) -> Result<()> {
         self.0.stop()
     }
+    /// Остановка запрошена либо worker завершился, в том числе из-за ошибки
+    /// цикла: о ней handler не вызывается, причину возвращает stop владельца.
+    pub fn is_stopped(&self) -> bool {
+        self.0.stopped()
+    }
 }
 
 /// Владелец фонового Dispatch. Drop из другого потока запрашивает остановку

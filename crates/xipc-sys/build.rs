@@ -35,7 +35,7 @@ fn watch(directory: &Path) {
             Some("c" | "h" | "asm" | "cmake" | "in")
         ) || path.file_name().is_some_and(|s| s == "CMakeLists.txt")
         {
-            println!("cargo:rerun-if-changed={}", path.display());
+            println!("cargo::rerun-if-changed={}", path.display());
         }
     }
 }
@@ -47,9 +47,9 @@ fn main() {
         "CMAKE",
         "CMAKE_GENERATOR",
     ] {
-        println!("cargo:rerun-if-env-changed={key}");
+        println!("cargo::rerun-if-env-changed={key}");
     }
-    println!("cargo:rerun-if-changed=native");
+    println!("cargo::rerun-if-changed=native");
     let target = env::var("TARGET").expect("TARGET");
     let platform = match target.as_str() {
         "x86_64-pc-windows-msvc" => "x64",
@@ -111,8 +111,8 @@ fn main() {
     let header = prefix.join("include/xipc/types.h");
     let archive = prefix.join("lib/xipc.lib");
     watch(&prefix.join("include/xipc"));
-    println!("cargo:rerun-if-changed={}", header.display());
-    println!("cargo:rerun-if-changed={}", archive.display());
+    println!("cargo::rerun-if-changed={}", header.display());
+    println!("cargo::rerun-if-changed={}", archive.display());
     assert!(
         archive.is_file(),
         "нет Release xipc.lib: {}",
@@ -139,7 +139,7 @@ fn main() {
     );
     let probe = out.join("abi-check");
     run(Command::new(&cmake)
-        .args(["-S", "native", "-B"])
+        .args(["--fresh", "-S", "native", "-B"])
         .arg(&probe)
         .args(["-A", platform])
         .arg(format!("-DXIPC_ARCHIVE={}", archive.display()))
@@ -153,10 +153,13 @@ fn main() {
         .arg(&probe)
         .args(["--config", "Release"]));
     println!(
-        "cargo:rustc-link-search=native={}",
+        "cargo::rustc-link-search=native={}",
         prefix.join("lib").display()
     );
-    println!("cargo:rustc-link-lib=static=xipc");
-    println!("cargo:rustc-link-lib=kernel32");
-    println!("cargo:include={}", prefix.join("include").display());
+    println!("cargo::rustc-link-lib=static=xipc");
+    println!("cargo::rustc-link-lib=kernel32");
+    println!(
+        "cargo::metadata=include={}",
+        prefix.join("include").display()
+    );
 }

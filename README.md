@@ -10,12 +10,12 @@ reactor, Auto API and temporary `c-core` feature have been removed.
 
 ## Build
 
-Rust 1.99+, Windows MSVC x86/x64. For source builds, install CMake 4 and the
+Rust 1.100+, Windows MSVC x86/x64. For source builds, install CMake 4 and the
 MSVC C/C++ tools. Set exactly one input:
 
 ```powershell
 $env:XIPC_SOURCE_DIR = 'D:/GitHub/VsProjects/xhook/ipc'
-cargo test --workspace -- --test-threads=1
+cargo test --workspace
 # Alternatively: unset XIPC_SOURCE_DIR and set XIPC_SDK_PREFIX to an
 # installed hosted Release SDK (xipc 2.2+).
 ```
