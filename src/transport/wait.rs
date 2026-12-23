@@ -31,6 +31,14 @@ pub fn wait_any(objects: &[&dyn AsHandle], wait: Wait) -> Result<usize> {
 }
 
 impl AsHandle for Beacon {
+    /// Событие маяка для ожидания, в том числе вместе с чужими объектами.
+    ///
+    /// Права дескриптора — только `SYNCHRONIZE | EVENT_MODIFY_STATE |
+    /// EVENT_QUERY_STATE` (у [`Beacon::unnamed`] без последнего). Его можно
+    /// ждать и дублировать с теми же правами; чтение и смена DACL, метки или
+    /// владельца через него дают отказ доступа.
+    /// Не вызывайте на нём `SetEvent` и `ResetEvent`: они обходят состояние
+    /// маяка. Для этого есть методы [`Beacon`].
     fn as_handle(&self) -> BorrowedHandle<'_> {
         // SAFETY: открытый Beacon держит HANDLE через Arc и не допускает close
         // до Drop последнего владельца; заимствование ограничено &self.
@@ -38,6 +46,12 @@ impl AsHandle for Beacon {
     }
 }
 impl AsHandle for CancellationToken {
+    /// Безымянное событие отмены для ожидания.
+    ///
+    /// Права дескриптора — только `SYNCHRONIZE | EVENT_MODIFY_STATE`: его
+    /// можно ждать и дублировать с теми же правами, но нельзя запросить
+    /// состояние через `NtQueryEvent`, прочитать или сменить DACL и владельца.
+    /// Отменяйте методом токена, а не через `SetEvent`.
     fn as_handle(&self) -> BorrowedHandle<'_> {
         // SAFETY: токен держит открытый Beacon через Arc до конца &self.
         unsafe { BorrowedHandle::borrow_raw(Self::handle(Some(self))) }
@@ -77,6 +91,12 @@ impl ProcessExit {
     }
 }
 impl AsHandle for ProcessExit {
+    /// Процесс для ожидания его завершения.
+    ///
+    /// Права дескриптора — только `SYNCHRONIZE |
+    /// PROCESS_QUERY_LIMITED_INFORMATION`: можно ждать и узнать время, код
+    /// выхода и путь образа. Завершить процесс, читать его память или
+    /// дублировать его дескрипторы нельзя.
     fn as_handle(&self) -> BorrowedHandle<'_> {
         // SAFETY: Arc удерживает process HANDLE весь срок заимствования &self.
         unsafe { BorrowedHandle::borrow_raw(self.0.0.as_ptr()) }
