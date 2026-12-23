@@ -315,6 +315,8 @@ impl Client {
     }
 
     /// Одна попытка соединения. Имя проверяет C-ядро; NUL отвергается Rust.
+    /// Остановка сервера во время рукопожатия даёт [`Error::Disconnected`]
+    /// сразу, не дожидаясь `wait`.
     pub fn connect(name: &str, wait: Wait, cancel: Option<&CancellationToken>) -> Result<Self> {
         Self::connect_with_namespace(name, None, wait, cancel)
     }
