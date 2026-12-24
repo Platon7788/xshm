@@ -1,6 +1,6 @@
 # xshm 1.2
 
-Безопасный Rust API над единственным C-ядром xipc из `xhook/ipc`, не старше 2.3 (2.x).
+Безопасный Rust API над единственным C-ядром xipc из `xhook/ipc`, не старше 2.3.1 (2.x).
 C/C++, Rust и prof-shm используют одну реализацию транспорта.
 
 Самостоятельные Rust-кольца, NT API, рукопожатие, реактор и Auto API удалены.
@@ -18,7 +18,7 @@ $env:XIPC_SOURCE_DIR = 'D:/GitHub/VsProjects/xhook/ipc'
 cargo test --workspace
 ```
 
-Либо задайте `XIPC_SDK_PREFIX` на установленный hosted Release SDK xipc 2.3 или новее (2.x),
+Либо задайте `XIPC_SDK_PREFIX` на установленный hosted Release SDK xipc 2.3.1 или новее (2.x),
 убрав `XIPC_SOURCE_DIR`. Архитектура и CRT SDK должны совпадать с Rust.
 Репозиторий настроен на статический CRT. Неверный ABI, CRT или SDK — ошибка
 сборки: компилятор C сверяет каждое объявление xipc-sys с заголовками xipc.

@@ -223,21 +223,26 @@ fn main() {
                 == ["#define", "XIPC_VERSION_MAJOR", "2"]),
         "нужен xipc ABI 2"
     );
-    let minor = text.lines().find_map(|line| {
-        let mut words = line.split_whitespace();
-        if words.next() == Some("#define") && words.next() == Some("XIPC_VERSION_MINOR") {
-            words.next().and_then(|n| n.parse::<u32>().ok())
-        } else {
-            None
-        }
-    });
-    // ABI у 2.2 тот же, но обещания xshm (коды подключения, выбор слота Multi,
-    // порча кольца при ожидании) выполняет только ядро 2.3.
+    let number = |name| {
+        text.lines().find_map(|line| {
+            let mut words = line.split_whitespace();
+            if words.next() == Some("#define") && words.next() == Some(name) {
+                words.next().and_then(|n| n.parse::<u32>().ok())
+            } else {
+                None
+            }
+        })
+    };
+    let (minor, patch) = (number("XIPC_VERSION_MINOR"), number("XIPC_VERSION_PATCH"));
+    // ABI у 2.2 и 2.3.0 тот же, но обещания xshm (коды подключения, выбор слота
+    // Multi, конечная работа вызова при враждебном пире) выполняет только 2.3.1.
+    let shown = |n: Option<u32>| n.map_or_else(|| "?".into(), |n| n.to_string());
     assert!(
-        minor.is_some_and(|n| n >= 3),
-        "нужен xipc 2.3 или новее, а {} объявляет 2.{}",
+        minor.zip(patch).is_some_and(|version| version >= (3, 1)),
+        "нужен xipc 2.3.1 или новее, а {} объявляет 2.{}.{}",
         header.display(),
-        minor.map_or_else(|| "?".into(), |n| n.to_string())
+        shown(minor),
+        shown(patch)
     );
     let probe = out.join("abi-check");
     run(Command::new(&cmake)

@@ -415,10 +415,10 @@ fn a_changed_header_stops_the_build() {
     }
 }
 
-/// Ядро 2.2 подходит по ABI, но ведёт себя иначе, чем обещает xshm: без
+/// Ядра 2.2 и 2.3.0 подходят по ABI, но ведут себя иначе, чем обещает xshm: без
 /// проверки версии сборка прошла бы молча.
 #[test]
-#[ignore = "отдельная сборка cargo, несколько секунд"]
+#[ignore = "отдельные сборки cargo, несколько секунд"]
 fn a_core_older_than_the_minimum_stops_the_build() {
     let mut copy = Copy::new("old-core");
     let prefix = copy.root.join("sdk");
@@ -426,14 +426,24 @@ fn a_core_older_than_the_minimum_stops_the_build() {
     copy.set("XIPC_SDK_PREFIX", &prefix);
     let header = prefix.join("include/xipc/types.h");
     let text = fs::read_to_string(&header).unwrap();
-    let minor = "#define XIPC_VERSION_MINOR ";
-    let current = text.lines().find(|line| line.starts_with(minor)).unwrap();
-    edit(&header, current, &format!("{minor}2"));
-    let (success, text) = copy.build();
-    assert!(
-        !success && text.contains("нужен xipc 2.3 или новее"),
-        "{text}"
-    );
+    for (name, minor, patch) in [("2.2.9", 2, 9), ("2.3.0", 3, 0)] {
+        let old: String = text
+            .lines()
+            .map(|line| match line.split_whitespace().nth(1) {
+                Some("XIPC_VERSION_MINOR") => format!("#define XIPC_VERSION_MINOR {minor}\n"),
+                Some("XIPC_VERSION_PATCH") => format!("#define XIPC_VERSION_PATCH {patch}\n"),
+                _ => format!("{line}\n"),
+            })
+            .collect();
+        fs::write(&header, old).unwrap();
+        let (success, text) = copy.build();
+        assert!(
+            !success
+                && text.contains("нужен xipc 2.3.1 или новее")
+                && text.contains(&format!("объявляет {name}")),
+            "{name}: {text}"
+        );
+    }
 }
 
 #[test]
