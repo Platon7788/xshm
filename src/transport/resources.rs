@@ -8,89 +8,106 @@ use xipc_sys::status;
 
 #[derive(Debug)]
 struct NamespaceInner(NonNull<xipc_sys::Namespace>);
-// SAFETY: после open пространство имён неизменно; NT HANDLE переносим между
-// потоками. Последний Arc закрывается лишь после всех заимствующих объектов.
+// SAFETY: это описание в куче C, не привязанное к потоку. Освобождает его
+// последний Arc, а каждый вызов C с ним держит заимствование до возврата.
 unsafe impl Send for NamespaceInner {}
-// SAFETY: из разделяемой ссылки доступно только чтение стабильного C-объекта.
+// SAFETY: после open описание неизменно, разделяемая ссылка даёт C только читать.
 unsafe impl Sync for NamespaceInner {}
 impl Drop for NamespaceInner {
     fn drop(&mut self) {
-        // SAFETY: последний владелец C-аллокации, заимствующих объектов уже нет.
+        // SAFETY: последний владелец C-аллокации. Объекты, созданные с ней, открыли
+        // пространство сами и к описанию не обращаются.
         unsafe { xipc_sys::xipc_namespace_free(self.0.as_ptr()) };
     }
 }
 
-/// Пространство имён ядра. Клоны и каналы сохраняют его дескриптор живым.
+/// Описание приватного пространства имён: граница и допуск процессов Low.
+///
+/// Объекты внутри не видит другой пользователь, и занять их имена заранее он не
+/// может. Обе стороны называют одну границу одним и тем же конструктором.
+///
+/// Само описание в ядре ничего не создаёт и не держит, и его можно освободить
+/// сразу после вызова, который его получил. Пространство открывают для себя
+/// сервер, клиент, маяк; оно исчезает с последним из них. Отсюда и ошибки: о
+/// недоступном или чужом пространстве говорят их вызовы, а не `open`.
+///
+/// [`Error::SecurityMismatch`] от них значит, что пространство держит тот, кто
+/// описал его другим конструктором.
 #[derive(Debug, Clone)]
 pub struct PrivateNamespace(Arc<NamespaceInner>);
 impl PrivateNamespace {
-    /// Открыть либо создать границу текущего пользователя. Политика доступа
-    /// объектов внутри задаётся отдельно в ChannelConfig/Beacon::open_with.
+    /// Пространство для процессов этого пользователя с меткой от Medium.
     ///
-    /// Вызов может ждать: открытие уже существующего пространства делает одну
-    /// паузу, до 16 мс. Если пространство всё время то появляется, то исчезает,
-    /// попытки идут обычно до 1,6 с, в худшем случае вдвое дольше, затем
-    /// возвращается `Error::NameCollision`.
-    ///
-    /// Ядро снимает пространство чуть позже, чем закрыт его последний держатель.
-    /// Каталог, открытый в этот миг, больше никто не найдёт, поэтому он
-    /// проверяется и отбрасывается. Снятие позже паузы проверка не видит, и
-    /// исправить каталог после возврата нельзя: клиенты не найдут сервер, пока он
-    /// не откроет пространство заново. До Windows 10 проверка слабее. Чтобы
-    /// исключить такой случай, пусть пространство всё время держит один
-    /// долгоживущий процесс, запущенный раньше остальных.
-    pub fn open(boundary: &str, security: Security) -> Result<Self> {
+    /// Пустая граница и граница с `\` — [`Error::InvalidConfig`].
+    pub fn open(boundary: &str) -> Result<Self> {
+        Self::describe(boundary, false)
+    }
+    /// То же, но внутрь пускают и процессы Low этого пользователя. Подключиться
+    /// такой процесс сможет, только если разрешает и [`Security`] сервера.
+    pub fn open_allow_low(boundary: &str) -> Result<Self> {
+        Self::describe(boundary, true)
+    }
+    fn describe(boundary: &str, allow_low: bool) -> Result<Self> {
         let boundary = CString::new(boundary)?;
-        let raw_security = security.raw()?;
         let ptr = NonNull::new(xipc_sys::xipc_namespace_alloc()).ok_or(Error::Allocation)?;
         let inner = NamespaceInner(ptr);
-        // SAFETY: уникальный нулевой объект; строки/политика живут до возврата.
-        // Alias диагностический и не участвует в идентичности NT-границы.
-        let code = unsafe {
-            xipc_sys::xipc_namespace_open(
-                ptr.as_ptr(),
-                boundary.as_ptr(),
-                c"xshm".as_ptr(),
-                &raw const raw_security,
-            )
-        };
-        check(code)?;
+        // SAFETY: уникальный нулевой объект; границу C копирует до возврата.
+        let code =
+            unsafe { xipc_sys::xipc_namespace_open(ptr.as_ptr(), boundary.as_ptr(), allow_low) };
+        // Системных вызовов здесь нет, поэтому NT не приходит.
+        check(code, || 0)?;
         Ok(Self(Arc::new(inner)))
     }
     pub(super) fn raw(&self) -> *const xipc_sys::Namespace {
         self.0.0.as_ptr()
     }
+    /// NULL для C — открытое имя.
+    pub(super) fn raw_or_null(namespace: Option<&Self>) -> *const xipc_sys::Namespace {
+        namespace.map_or(std::ptr::null(), Self::raw)
+    }
 }
 
 #[derive(Debug)]
-struct BeaconInner {
-    ptr: NonNull<xipc_sys::Beacon>,
-    // C не дублирует namespace: сохраняем его до завершения C free.
-    namespace: Option<PrivateNamespace>,
-}
-// SAFETY: после open C разрешает concurrent raise/lower/clear/wait.
+struct BeaconInner(NonNull<xipc_sys::Beacon>);
+// SAFETY: после open C разрешает вызывать raise/lower/wait из разных потоков.
 // Drop закрывает объект только после последнего Arc и завершения вызовов.
 unsafe impl Send for BeaconInner {}
-// SAFETY: C использует NT-объекты и атомарные shared-поля, Rust не создаёт
-// ссылок на их память; open/close не пересекаются с вызовами через Arc.
+// SAFETY: разделяемая ссылка доступна только этим вызовам, а open и close с ними
+// не пересекаются: до open объект не разделён, close ждёт последнего Arc.
 unsafe impl Sync for BeaconInner {}
 impl BeaconInner {
-    fn new(namespace: Option<PrivateNamespace>) -> Result<Self> {
-        let ptr = NonNull::new(xipc_sys::xipc_beacon_alloc()).ok_or(Error::Allocation)?;
-        Ok(Self { ptr, namespace })
+    fn new() -> Result<Self> {
+        NonNull::new(xipc_sys::xipc_beacon_alloc())
+            .map(Self)
+            .ok_or(Error::Allocation)
+    }
+    fn check(&self, code: i32) -> Result<()> {
+        check(code, || {
+            // SAFETY: self держит объект; C разрешает спрашивать из любого потока.
+            unsafe { xipc_sys::xipc_beacon_last_ntstatus(self.0.as_ptr()) }
+        })
     }
 }
 impl Drop for BeaconInner {
     fn drop(&mut self) {
-        // SAFETY: последний владелец, все вызовы/ожидания завершились.
-        // Поле namespace будет освобождено только после этого вызова.
-        unsafe { xipc_sys::xipc_beacon_free(self.ptr.as_ptr()) };
+        // SAFETY: последний владелец, все вызовы и ожидания завершились.
+        unsafe { xipc_sys::xipc_beacon_free(self.0.as_ptr()) };
     }
 }
 
-/// Разделяемый маяк. Закрывается после последнего клона и всех ожиданий.
-/// Методы raise/lower предназначены владельцу публикации; наблюдатель
-/// использует wait/is_raised/clear_if_stale и не гасит живой сервер.
+/// Именованное событие приложения с ручным сбросом. Закрывается после последнего
+/// клона и всех ожиданий.
+///
+/// Маяк ничего не говорит о сервере: процесс, поднявший его, мог умереть, и
+/// маяк остался поднятым. Сам xshm маяков не поднимает. Есть ли сервер, говорит
+/// [`ServerWatch`](crate::ServerWatch).
+///
+/// Маяк xipc 2.x — другое событие, и вместе они не работают: под открытым именем
+/// тот, кто пришёл вторым, получает ошибку (здесь — [`Error::VersionMismatch`]).
+/// В приватном пространстве ошибки нет, и стороны друг друга не услышат.
+///
+/// NTSTATUS в [`Error::KernelCall`] один на маяк со всеми его клонами: если
+/// отказы случились сразу в нескольких потоках, поток может получить чужой.
 #[derive(Debug, Clone)]
 pub struct Beacon(Arc<BeaconInner>);
 impl Beacon {
@@ -98,7 +115,7 @@ impl Beacon {
     pub fn open(name: &str) -> Result<Self> {
         Self::open_with(name, Security::default(), None)
     }
-    /// Открыть маяк с заданной политикой; пространство имён удерживается объектом.
+    /// Открыть маяк. `security` действует, если событие создаёт этот вызов.
     pub fn open_with(
         name: &str,
         security: Security,
@@ -106,59 +123,47 @@ impl Beacon {
     ) -> Result<Self> {
         let name = CString::new(name)?;
         let raw_security = security.raw()?;
-        let inner = BeaconInner::new(namespace)?;
-        let ns = inner
-            .namespace
-            .as_ref()
-            .map_or(std::ptr::null(), PrivateNamespace::raw);
-        // SAFETY: уникальная C-аллокация; строки и политика живут до возврата,
-        // namespace удерживается inner до закрытия маяка.
+        let inner = BeaconInner::new()?;
+        // SAFETY: уникальная C-аллокация; строка, политика и пространство живут до
+        // возврата, дольше они C не нужны.
         let code = unsafe {
             xipc_sys::xipc_beacon_open(
-                inner.ptr.as_ptr(),
+                inner.0.as_ptr(),
                 name.as_ptr(),
                 &raw const raw_security,
-                ns,
+                PrivateNamespace::raw_or_null(namespace.as_ref()),
             )
         };
-        check(code)?;
+        inner.check(code)?;
         Ok(Self(Arc::new(inner)))
     }
     /// Создать безымянное manual-reset событие через C-ядро.
     pub fn unnamed() -> Result<Self> {
-        let inner = BeaconInner::new(None)?;
+        let inner = BeaconInner::new()?;
         // SAFETY: уникальный нулевой C-объект; ошибка очищает его.
-        check(unsafe { xipc_sys::xipc_beacon_unnamed(inner.ptr.as_ptr()) })?;
+        inner.check(unsafe { xipc_sys::xipc_beacon_unnamed(inner.0.as_ptr()) })?;
         Ok(Self(Arc::new(inner)))
     }
-    /// Опубликовать присутствие. Разрешено владельцу соответствующего сервера.
+    /// Поднять маяк: просыпаются все, кто его ждёт, и он остаётся поднятым.
     pub fn raise(&self) -> Result<()> {
         // SAFETY: Arc удерживает объект; C разрешает эту конкурентную операцию.
-        check(unsafe { xipc_sys::xipc_beacon_raise(self.0.ptr.as_ptr()) })
+        self.0
+            .check(unsafe { xipc_sys::xipc_beacon_raise(self.0.0.as_ptr()) })
     }
-    /// Снять собственную публикацию; наблюдателю нужен clear_if_stale.
+    /// Опустить маяк.
     pub fn lower(&self) -> Result<()> {
         // SAFETY: Arc удерживает объект; C разрешает эту конкурентную операцию.
-        check(unsafe { xipc_sys::xipc_beacon_lower(self.0.ptr.as_ptr()) })
-    }
-    /// Убрать устаревшую публикацию по правилам C-ядра. В режиме stateless
-    /// ядро может только сбросить событие; это ограничение C-протокола.
-    pub fn clear_if_stale(&self) -> Result<bool> {
-        let mut cleared = false;
-        // SAFETY: Arc держит объект; cleared локален и доступен для записи.
-        check(unsafe {
-            xipc_sys::xipc_beacon_clear_if_stale(self.0.ptr.as_ptr(), &raw mut cleared)
-        })?;
-        Ok(cleared)
+        self.0
+            .check(unsafe { xipc_sys::xipc_beacon_lower(self.0.0.as_ptr()) })
     }
     /// Проверить состояние, сохраняя ошибку NT-ожидания вместо ложного false.
     pub fn is_raised(&self) -> Result<bool> {
         // SAFETY: Arc удерживает событие; timeout=0 не блокирует и не сбрасывает его.
-        match unsafe { xipc_sys::xipc_beacon_wait(self.0.ptr.as_ptr(), 0) } {
+        match unsafe { xipc_sys::xipc_beacon_wait(self.0.0.as_ptr(), 0) } {
             status::OK => Ok(true),
             status::TIMEOUT => Ok(false),
             code => {
-                check(code)?;
+                self.0.check(code)?;
                 Err(Error::InvalidCoreResult)
             }
         }
@@ -168,28 +173,19 @@ impl Beacon {
         let ms = wait.milliseconds()?;
         let handles = [self.handle(), CancellationToken::handle(cancel)];
         let count = if cancel.is_some() { 2 } else { 1 };
+        let mut status = 0;
         // SAFETY: оба Arc заимствованы до возврата, массив содержит count
-        // валидных HANDLE; C не сохраняет указатель массива.
-        match unsafe { xipc_sys::xipc_wait_any(handles.as_ptr(), count, ms) } {
+        // валидных HANDLE, status доступен для записи; C адресов не сохраняет.
+        match unsafe { xipc_sys::xipc_wait_any(handles.as_ptr(), count, ms, &raw mut status) } {
             0 => Ok(()),
             1 if cancel.is_some() => Err(Error::Cancelled),
             -1 => Err(Error::Timeout),
-            -2 => Err(Error::KernelCall),
+            -2 => Err(Error::KernelCall { status }),
             _ => Err(Error::InvalidCoreResult),
         }
     }
     pub(super) fn handle(&self) -> *mut c_void {
         // SAFETY: Arc удерживает открытый маяк; возвращаемый HANDLE заимствован.
-        unsafe { xipc_sys::xipc_beacon_handle(self.0.ptr.as_ptr()) }
+        unsafe { xipc_sys::xipc_beacon_handle(self.0.0.as_ptr()) }
     }
-}
-
-/// Проверить существование лобби, не подключаясь к нему. Как и в C API,
-/// отсутствие доступа или ошибка открытия дают false; это подсказка для
-/// обнаружения, а не проверка аутентичности или гарантированное подключение.
-pub fn lobby_exists(name: &str, namespace: Option<&PrivateNamespace>) -> Result<bool> {
-    let name = CString::new(name)?;
-    let ns = namespace.map_or(std::ptr::null(), PrivateNamespace::raw);
-    // SAFETY: строка и заимствованный namespace живы на всё время C-вызова.
-    Ok(unsafe { xipc_sys::xipc_lobby_exists(name.as_ptr(), ns) })
 }

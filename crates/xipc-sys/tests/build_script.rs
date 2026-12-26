@@ -19,12 +19,22 @@ const TARGET: &str = if cfg!(target_pointer_width = "64") {
 } else {
     "i686-pc-windows-msvc"
 };
+const OTHER_TARGET: &str = if cfg!(target_pointer_width = "64") {
+    "i686-pc-windows-msvc"
+} else {
+    "x86_64-pc-windows-msvc"
+};
 const STATIC_CRT: &str = "-Ctarget-feature=+crt-static";
 const DYNAMIC_CRT: &str = "-Ctarget-feature=-crt-static";
 const CRT: &str = if cfg!(target_feature = "crt-static") {
     STATIC_CRT
 } else {
     DYNAMIC_CRT
+};
+const OTHER_CRT: &str = if cfg!(target_feature = "crt-static") {
+    DYNAMIC_CRT
+} else {
+    STATIC_CRT
 };
 
 fn source() -> PathBuf {
@@ -65,6 +75,7 @@ struct Copy {
     root: PathBuf,
     environment: Vec<(String, PathBuf)>,
     crt: &'static str,
+    target: &'static str,
 }
 
 impl Copy {
@@ -95,6 +106,7 @@ impl Copy {
             root,
             environment: Vec::new(),
             crt: CRT,
+            target: TARGET,
         }
     }
 
@@ -112,7 +124,7 @@ impl Copy {
         let mut cargo = Command::new(env!("CARGO"));
         cargo
             .current_dir(self.root.join("crate"))
-            .args(["build", "-v", "--offline", "--target", TARGET])
+            .args(["build", "-v", "--offline", "--target", self.target])
             .env("CARGO_TARGET_DIR", self.root.join("t"))
             .env("RUSTFLAGS", self.crt);
         for key in ["XIPC_SOURCE_DIR", "XIPC_SDK_PREFIX", "CL", "_CL_", "CFLAGS"] {
@@ -173,11 +185,14 @@ impl Drop for Copy {
 /// который обязан быть в ошибке сборки.
 type Mutant = (&'static str, [&'static str; 2], &'static str, &'static str);
 
-const MUTANTS: [Mutant; 15] = [
+/// Закреплённое в `build/abi.rs` число функций.
+const FUNCTIONS: &str = "70";
+
+const MUTANTS: [Mutant; 19] = [
     (
         "status",
         ["TIMEOUT: i32 = 4", "TIMEOUT: i32 = 5"],
-        "59",
+        FUNCTIONS,
         "XIPC_E_TIMEOUT is not 5",
     ),
     (
@@ -186,19 +201,19 @@ const MUTANTS: [Mutant; 15] = [
             "0xFFFF_FFFF;\n/// Предел слотов",
             "0x7FFF_FFFF;\n/// Предел слотов",
         ],
-        "59",
+        FUNCTIONS,
         "XIPC_INFINITE is not",
     ),
     (
         "security-kind",
         ["EVERYONE: i32 = 2", "EVERYONE: i32 = 3"],
-        "59",
+        FUNCTIONS,
         "XIPC_SECURITY_EVERYONE is not 3",
     ),
     (
         "parameter",
         ["payload_len: u32", "payload_len: u16"],
-        "59",
+        FUNCTIONS,
         "xipc_wait_for_space: signature differs",
     ),
     (
@@ -207,7 +222,7 @@ const MUTANTS: [Mutant; 15] = [
             "xipc_try_send(conn: *mut Conn, data: *const",
             "xipc_try_send(conn: *mut Conn, data: *mut",
         ],
-        "59",
+        FUNCTIONS,
         "xipc_try_send: signature differs",
     ),
     (
@@ -216,13 +231,13 @@ const MUTANTS: [Mutant; 15] = [
             "xipc_peer_pid(conn: *const Conn) -> u32",
             "xipc_peer_pid(conn: *const Conn) -> i32",
         ],
-        "59",
+        FUNCTIONS,
         "xipc_peer_pid: signature differs",
     ),
     (
         "enum",
         ["-> DisconnectReason", "-> u32"],
-        "59",
+        FUNCTIONS,
         "xipc_conn_end_reason: signature differs",
     ),
     (
@@ -231,14 +246,54 @@ const MUTANTS: [Mutant; 15] = [
             "xipc_beacon_lower(beacon: *mut Beacon",
             "xipc_beacon_lower(beacon: *mut Beacon, x: u32",
         ],
-        "59",
+        FUNCTIONS,
         "xipc_beacon_lower: signature differs",
     ),
     (
         "callback",
-        ["*const Registration) -> bool", "*mut Registration) -> bool"],
-        "59",
+        [
+            "*const Registration) -> AdmitVerdict",
+            "*mut Registration) -> AdmitVerdict",
+        ],
+        FUNCTIONS,
         "xipc_admit_fn: signature differs",
+    ),
+    // Прежний допуск 1.x: его `false` стал бы номером ошибки, а `true` — допуском.
+    (
+        "callback-result",
+        [
+            "*const Registration) -> AdmitVerdict",
+            "*const Registration) -> bool",
+        ],
+        FUNCTIONS,
+        "xipc_admit_fn: signature differs",
+    ),
+    (
+        "verdicts",
+        [
+            "ADMIT: i32 = 1;\n    pub const REJECT: i32 = 2;",
+            "ADMIT: i32 = 2;\n    pub const REJECT: i32 = 1;",
+        ],
+        FUNCTIONS,
+        "XIPC_REJECT is not 1",
+    ),
+    (
+        "session",
+        [
+            "slot: u32, session: u64) -> Status;",
+            "slot: u32, session: u32) -> Status;",
+        ],
+        FUNCTIONS,
+        "xipc_multi_disconnect_client: signature differs",
+    ),
+    (
+        "overwritten",
+        [
+            "id: u32,\n        data: *const c_void,\n        len: u32,\n        overwritten: *mut u32,\n",
+            "id: u32,\n        data: *const c_void,\n        len: u32,\n",
+        ],
+        FUNCTIONS,
+        "xipc_dispatch_send: signature differs",
     ),
     (
         "field-order",
@@ -246,7 +301,7 @@ const MUTANTS: [Mutant; 15] = [
             "pub capacity: u32,\n    pub max_messages: u32,",
             "pub max_messages: u32,\n    pub capacity: u32,",
         ],
-        "59",
+        FUNCTIONS,
         "xipc_ring_config.capacity: offset is not 4",
     ),
     (
@@ -255,13 +310,13 @@ const MUTANTS: [Mutant; 15] = [
             "pub descriptor: *const c_void",
             "pub descriptor: *mut c_void",
         ],
-        "59",
+        FUNCTIONS,
         "xipc_security.descriptor: type differs",
     ),
     (
         "array",
         ["pub name: [u8; 65]", "pub name: [u8; 64]"],
-        "59",
+        FUNCTIONS,
         "xipc_registration.name: type differs",
     ),
     (
@@ -270,13 +325,13 @@ const MUTANTS: [Mutant; 15] = [
             "    pub safe fn xipc_conn_alloc",
             "    pub fn xipc_absent();\n    pub safe fn xipc_conn_alloc",
         ],
-        "60",
+        "71",
         "xipc_absent: signature differs",
     ),
     (
         "lost-function",
         ["    pub fn xipc_conn_free(conn: *mut Conn);\n", ""],
-        "59",
+        FUNCTIONS,
         "состав src/lib.rs изменился",
     ),
     (
@@ -285,7 +340,7 @@ const MUTANTS: [Mutant; 15] = [
             "    pub safe fn xipc_conn_alloc",
             "    #[cfg(any())]\n    pub safe fn xipc_conn_alloc",
         ],
-        "59",
+        FUNCTIONS,
         "ожидалось `pub`, есть `#`",
     ),
 ];
@@ -298,7 +353,11 @@ fn a_broken_declaration_stops_the_build() {
         copy.set("XIPC_SDK_PREFIX", sdk());
         edit(&copy.root.join("crate/src/lib.rs"), from, to);
         let counts = copy.root.join("crate/build/abi.rs");
-        edit(&counts, "functions: 59", &format!("functions: {functions}"));
+        edit(
+            &counts,
+            &format!("functions: {FUNCTIONS}"),
+            &format!("functions: {functions}"),
+        );
         let (success, text) = copy.build();
         assert!(!success && text.contains(expected), "{name}: {text}");
     };
@@ -320,14 +379,14 @@ type HeaderMutant = (
     &'static str,
 );
 
-const HEADERS: [HeaderMutant; 8] = [
+const HEADERS: [HeaderMutant; 12] = [
     // Оба поля x64 занимают промежуток выравнивания: размер не меняется.
     (
         "middle",
         "dispatch.h",
-        "xipc_layout           channel_layout;",
+        "int32_t                   ntstatus;",
         " uint32_t hidden;",
-        "xipc_dispatch_options: fields do not take",
+        "xipc_dispatch_event: fields do not take",
     ),
     (
         "tail",
@@ -339,8 +398,8 @@ const HEADERS: [HeaderMutant; 8] = [
     (
         "status",
         "types.h",
-        "XIPC_E_NO_MEMORY            = 25,",
-        " XIPC_E_NEW = 26,",
+        "XIPC_E_SECURITY_MISMATCH    = 28,",
+        " XIPC_E_NEW = 29,",
         "XIPC_E_NEW",
     ),
     (
@@ -360,16 +419,44 @@ const HEADERS: [HeaderMutant; 8] = [
     (
         "multi",
         "multi.h",
-        "XIPC_MEV_ERROR      = 5,",
-        " XIPC_MEV_NEW = 6,",
+        "XIPC_MEV_WRITABLE   = 6,",
+        " XIPC_MEV_NEW = 7,",
         "XIPC_MEV_NEW",
     ),
     (
         "dispatch",
         "dispatch.h",
-        "XIPC_DEV_ERROR             = 5,",
-        " XIPC_DEV_NEW = 6,",
+        "XIPC_DEV_WRITABLE          = 6,",
+        " XIPC_DEV_NEW = 7,",
         "XIPC_DEV_NEW",
+    ),
+    (
+        "trust",
+        "types.h",
+        "XIPC_TRUST_ANY_USER  = 1,",
+        " XIPC_TRUST_NEW = 2,",
+        "XIPC_TRUST_NEW",
+    ),
+    (
+        "when-full",
+        "types.h",
+        "XIPC_WHEN_FULL_WAIT = 1,",
+        " XIPC_WHEN_FULL_NEW = 2,",
+        "XIPC_WHEN_FULL_NEW",
+    ),
+    (
+        "verdict",
+        "dispatch.h",
+        "XIPC_REJECT      = 2,",
+        " XIPC_ADMIT_NEW = 3,",
+        "XIPC_ADMIT_NEW",
+    ),
+    (
+        "server-kind",
+        "watch.h",
+        "XIPC_SERVER_DISPATCH = 3,",
+        " XIPC_SERVER_NEW = 4,",
+        "XIPC_SERVER_NEW",
     ),
     (
         "function",
@@ -415,35 +502,126 @@ fn a_changed_header_stops_the_build() {
     }
 }
 
-/// Ядра 2.2, 2.3.0 и 2.3.1 подходят по ABI, но ведут себя иначе, чем обещает xshm: без
-/// проверки версии сборка прошла бы молча.
-#[test]
-#[ignore = "отдельные сборки cargo, несколько секунд"]
-fn a_core_older_than_the_minimum_stops_the_build() {
-    let mut copy = Copy::new("old-core");
+/// Поменять в `types.h` только номер версии.
+fn set_version(header: &Path, version: [&str; 3]) {
+    let text = fs::read_to_string(header).unwrap();
+    let other: String = text
+        .lines()
+        .map(|line| {
+            let name = line.split_whitespace().nth(1);
+            let part = ["MAJOR", "MINOR", "PATCH"]
+                .iter()
+                .position(|part| name == Some(format!("XIPC_VERSION_{part}").as_str()));
+            part.map_or_else(
+                || format!("{line}\n"),
+                |i| format!("#define {} {}\n", name.unwrap(), version[i]),
+            )
+        })
+        .collect();
+    fs::write(header, other).unwrap();
+}
+
+/// Копия настоящего SDK и путь к её `types.h`.
+fn versioned(name: &str) -> (Copy, PathBuf) {
+    let mut copy = Copy::new(name);
     let prefix = copy.root.join("sdk");
     self::copy(&sdk(), &prefix);
     copy.set("XIPC_SDK_PREFIX", &prefix);
-    let header = prefix.join("include/xipc/types.h");
-    let text = fs::read_to_string(&header).unwrap();
-    for (name, minor, patch) in [("2.2.9", 2, 9), ("2.3.0", 3, 0), ("2.3.1", 3, 1)] {
-        let old: String = text
-            .lines()
-            .map(|line| match line.split_whitespace().nth(1) {
-                Some("XIPC_VERSION_MINOR") => format!("#define XIPC_VERSION_MINOR {minor}\n"),
-                Some("XIPC_VERSION_PATCH") => format!("#define XIPC_VERSION_PATCH {patch}\n"),
-                _ => format!("{line}\n"),
-            })
-            .collect();
-        fs::write(&header, old).unwrap();
-        let (success, text) = copy.build();
-        assert!(
-            !success
-                && text.contains("нужен xipc 2.3.2 или новее")
-                && text.contains(&format!("объявляет {name}")),
-            "{name}: {text}"
-        );
+    (copy, prefix.join("include/xipc/types.h"))
+}
+
+fn refuses(copy: &Copy, declared: &str) {
+    let (success, text) = copy.build();
+    assert!(
+        !success
+            && text.contains("нужен xipc 3.0.0 или новее (3.x)")
+            && text.contains(&format!("объявляет {declared}")),
+        "{declared}: {text}"
+    );
+}
+
+/// Заголовки здесь настоящие, поменян только номер: остановить сборку может лишь
+/// проверка версии. Ошибку даёт build.rs, до компилятора C дело не доходит.
+fn a_core_of_these_versions_stops_the_build(copy: &str, versions: &[[&str; 3]]) {
+    let (copy, header) = versioned(copy);
+    for version in versions {
+        set_version(&header, *version);
+        refuses(&copy, &version.join("."));
     }
+}
+
+#[test]
+#[ignore = "отдельные сборки cargo, несколько секунд"]
+fn a_core_older_than_the_minimum_stops_the_build() {
+    let versions = [["2", "2", "9"], ["2", "3", "1"], ["2", "3", "2"]];
+    a_core_of_these_versions_stops_the_build("old-core", &versions);
+}
+
+/// «Не старше 3.0.0» мало: у 4.0 могут быть те же объявления и другое поведение.
+#[test]
+#[ignore = "отдельные сборки cargo, несколько секунд"]
+fn a_core_of_the_next_major_version_stops_the_build() {
+    a_core_of_these_versions_stops_the_build("next-core", &[["4", "0", "0"]]);
+}
+
+/// Исправления и дополнения 3.x крейту подходят: он требует не меньше, а не ровно.
+#[test]
+#[ignore = "отдельные сборки cargo, около 20 секунд"]
+fn a_later_core_of_the_same_major_version_is_accepted() {
+    let (copy, header) = versioned("later-core");
+    for version in [["3", "0", "1"], ["3", "1", "0"]] {
+        set_version(&header, version);
+        let (success, text) = copy.build();
+        assert!(success, "{version:?}: {text}");
+    }
+}
+
+/// Номер 3.1: у 3.0 непрочитанный PATCH меньше наименьшего и отвергнут сравнением.
+#[test]
+#[ignore = "отдельная сборка cargo, несколько секунд"]
+fn a_version_that_cannot_be_read_stops_the_build() {
+    let (copy, header) = versioned("unread-core");
+    set_version(&header, ["3", "1", "0-rc1"]);
+    refuses(&copy, "3.1.?");
+}
+
+/// В этом дереве, кроме заголовка, ничего нет: CMake остановился бы первым и с
+/// другой ошибкой.
+#[test]
+#[ignore = "отдельная сборка cargo, несколько секунд"]
+fn a_foreign_source_is_refused_before_it_is_built() {
+    let mut copy = Copy::new("old-source");
+    let tree = copy.root.join("xhook/ipc");
+    let header = tree.join("include/xipc/types.h");
+    fs::create_dir_all(header.parent().unwrap()).unwrap();
+    self::copy(&source().join("include/xipc/types.h"), &header);
+    set_version(&header, ["2", "3", "2"]);
+    copy.set("XIPC_SOURCE_DIR", &tree);
+    refuses(&copy, "2.3.2");
+}
+
+/// Библиотека другой архитектуры или с другим CRT иначе дошла бы до компоновки
+/// приложения, где причину уже не видно.
+#[test]
+#[ignore = "отдельные сборки cargo, нужны обе цели MSVC"]
+fn a_foreign_sdk_is_refused() {
+    let mut copy = Copy::new("foreign-sdk");
+    copy.set("XIPC_SDK_PREFIX", sdk());
+    copy.crt = OTHER_CRT;
+    let (success, text) = copy.build();
+    assert!(!success && text.contains("CRT mismatch"), "{text}");
+    copy.crt = CRT;
+    copy.target = OTHER_TARGET;
+    let (success, text) = copy.build();
+    assert!(!success && text.contains("architecture mismatch"), "{text}");
+}
+
+#[test]
+#[ignore = "отдельная сборка cargo, несколько секунд"]
+fn a_build_without_a_core_says_what_to_set() {
+    let (success, text) = Copy::new("no-core").build();
+    let expected = "задайте XIPC_SOURCE_DIR=<xhook/ipc> или XIPC_SDK_PREFIX=";
+    assert!(!success && text.contains(expected), "{text}");
 }
 
 #[test]
@@ -531,11 +709,7 @@ fn source_build_follows_the_compiler_settings() {
     // Перезапуска build.rs мало: MSBuild не замечает CL сам.
     assert!(copy.core_library() > before, "ядро не перекомпилировано");
 
-    copy.crt = if CRT == STATIC_CRT {
-        DYNAMIC_CRT
-    } else {
-        STATIC_CRT
-    };
+    copy.crt = OTHER_CRT;
     let (success, text) = copy.build();
     assert!(success && !text.contains("Fresh xipc-sys"), "CRT: {text}");
     copy.fresh("CRT повторно");

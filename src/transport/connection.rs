@@ -1,22 +1,24 @@
 //! Эксклюзивное владение C-соединениями и заимствованная серверная сессия.
 use super::error::check;
-use super::options::retry_milliseconds;
-use super::{CancellationToken, ChannelConfig, Error, PrivateNamespace, Result, Wait};
+use super::options::protocol_milliseconds;
+use super::{
+    CancellationToken, ChannelConfig, ClientConnectOptions, ConnectBudget, DispatchClientOptions,
+    DispatchConnectionInfo, Error, PrivateNamespace, Result, ServerTrust, Wait,
+};
 use std::cell::Cell;
 use std::ffi::CString;
 use std::marker::PhantomData;
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle};
 use std::ptr::NonNull;
+use std::time::Duration;
 use xipc_sys::{ready, status};
 
 #[derive(Debug)]
 struct Owned {
     ptr: NonNull<xipc_sys::Conn>,
     _not_sync: PhantomData<Cell<()>>,
-    namespace: Option<PrivateNamespace>,
 }
-// SAFETY: перемещаем только эксклюзивного владельца. C conn не привязан к
-// потоку; mutex лобби принадлежит только синхронному connect, не сессии.
+// SAFETY: перемещаем только эксклюзивного владельца, C conn не привязан к потоку.
 unsafe impl Send for Owned {}
 impl Owned {
     fn activity(
@@ -32,9 +34,8 @@ impl Owned {
         };
         let timeout = wait.milliseconds()?;
         let mut ready = 0;
-        let mut reason = 0;
-        // SAFETY: уникальный conn, живой заимствованный HANDLE и доступные
-        // выходные числа. Проверки протокола/arm/recheck выполняет только C.
+        // SAFETY: уникальный conn, живой заимствованный HANDLE и доступное
+        // выходное число. Проверки протокола/arm/recheck выполняет только C.
         let code = unsafe {
             xipc_sys::xipc_wait_activity(
                 self.ptr.as_ptr(),
@@ -42,12 +43,9 @@ impl Owned {
                 timeout,
                 signal.map_or(std::ptr::null_mut(), |h| h.as_raw_handle()),
                 &raw mut ready,
-                &raw mut reason,
+                std::ptr::null_mut(),
             )
         };
-        if code == status::NOT_CONNECTED {
-            return Err(Error::Disconnected(reason.into()));
-        }
         self.status(code)?;
         if ready == 0
             || ready & !(ready::READABLE | ready::WRITABLE) != 0
@@ -60,21 +58,25 @@ impl Owned {
             writable: ready & ready::WRITABLE != 0,
         })
     }
-    fn new(namespace: Option<PrivateNamespace>) -> Result<Self> {
+    fn new() -> Result<Self> {
         let ptr = NonNull::new(xipc_sys::xipc_conn_alloc()).ok_or(Error::Allocation)?;
         Ok(Self {
             ptr,
             _not_sync: PhantomData,
-            namespace,
         })
     }
-    fn status(&mut self, code: i32) -> Result<()> {
+    fn status(&self, code: i32) -> Result<()> {
         if code == status::NOT_CONNECTED {
-            // SAFETY: живое эксклюзивно принадлежащее нам C-соединение.
+            // SAFETY: живое принадлежащее нам C-соединение; Owned не Sync, поэтому
+            // одновременных вызовов нет.
             let reason = unsafe { xipc_sys::xipc_conn_end_reason(self.ptr.as_ptr()) };
             return Err(Error::Disconnected(reason.into()));
         }
-        check(code)
+        check(code, || {
+            // SAFETY: то же соединение; после отказа C его уже закрыл, но NTSTATUS
+            // оставил.
+            unsafe { xipc_sys::xipc_last_ntstatus(self.ptr.as_ptr()) }
+        })
     }
     fn try_send(&mut self, message: &[u8]) -> Result<()> {
         let len = u32::try_from(message.len()).map_err(|_| Error::LengthTooLarge)?;
@@ -125,20 +127,16 @@ impl Owned {
     }
     fn wait(&mut self, wait: Wait, cancel: Option<&CancellationToken>) -> Result<()> {
         let ms = wait.milliseconds()?;
-        let mut reason = 0;
         // SAFETY: conn эксклюзивен; cancel заимствован и держит HANDLE живым
-        // всё ожидание; C не сохраняет указатель на локальный reason.
+        // всё ожидание. Причину конца даст status.
         let code = unsafe {
             xipc_sys::xipc_wait_readable(
                 self.ptr.as_ptr(),
                 ms,
                 CancellationToken::handle(cancel),
-                &raw mut reason,
+                std::ptr::null_mut(),
             )
         };
-        if code == status::NOT_CONNECTED {
-            return Err(Error::Disconnected(reason.into()));
-        }
         self.status(code)
     }
 }
@@ -150,21 +148,52 @@ impl Drop for Owned {
     }
 }
 
+/// У Single одно место, и «мест нет» означает «занят другим клиентом».
+fn occupied(result: Result<()>) -> Result<()> {
+    match result {
+        Err(Error::NoFreeSlot) => Err(Error::Busy),
+        other => other,
+    }
+}
+
+/// Один запуск сервера: у следующего с тем же именем значение другое. Пригодно
+/// для сравнения и журнала; конца этого запуска ждёт
+/// [`ServerWatch::wait_gone`](crate::ServerWatch::wait_gone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ServerInstance(pub(super) u64);
+
 /// Клиентская сторона: перемещаема между потоками, но не разделяется без lock.
+///
+/// # Подключение
+///
+/// Все виды ждут только сервера и места, и только если для этого есть срок
+/// ([`ConnectBudget`](crate::ConnectBudget)). Остальные ошибки возвращаются сразу
+/// и при бесконечном сроке: нет доступа, чужой сервер ([`Error::Untrusted`]),
+/// xipc 2.x под этим именем ([`Error::VersionMismatch`]), сервер другого вида,
+/// нехватка памяти. Повторяет после них приложение, с паузой.
+///
+/// Если сервер принял клиента в тот миг, когда вышел срок, подключение
+/// состоялось. При отмене такое соединение закрывается, ответ — `Cancelled`.
+/// В приватном пространстве срок и отмена могут запоздать на 1,6 с.
+///
+/// # Последние сообщения
 ///
 /// Отказ отправки не означает, что читать больше нечего:
 ///
 /// ```
-/// use xshm::{ChannelConfig, Client, Error, Server, Wait};
-/// let wait = Wait::For(std::time::Duration::from_secs(5));
+/// use xshm::{ChannelConfig, Client, Error, Server, ServerTrust, Wait};
+/// let limit = std::time::Duration::from_secs(5);
+/// let wait = Wait::For(limit);
 /// let name = format!("xshm_doc_last_frame_{}", std::process::id());
 /// let mut server = Server::bind(&name, ChannelConfig::default())?;
-/// let connecting = std::thread::spawn(move || Client::connect(&name, wait, None));
+/// let connecting = std::thread::spawn(move || {
+///     Client::connect(&name, ServerTrust::SameUser, limit, None)
+/// });
 /// let mut session = server.accept(wait, None)?;
 /// let mut client = connecting.join().unwrap()?;
 /// session.try_send(b"BYE")?;
 /// drop(session);
-/// assert!(matches!(client.try_send(b"data"), Err(Error::Disconnected(_))));
+/// assert!(matches!(client.try_send(b"data"), Err(Error::SendClosed)));
 /// let mut buffer = [0; 3];
 /// assert_eq!(client.receive_into(&mut buffer)?, 3); // последнее сообщение цело
 /// assert!(matches!(client.receive_into(&mut buffer), Err(Error::Disconnected(_))));
@@ -186,35 +215,22 @@ impl Client {
     ) -> Result<super::Readiness> {
         self.0.activity(pending, wait, Some(wake.as_handle()))
     }
-    /// Дождаться доступного канала через C discovery/claim-free события.
-    /// При исчерпании бюджета возвращается последняя ошибка попытки C.
+    /// Подключиться к [`Server`], дождавшись его самого и свободного места.
+    ///
+    /// Одна попытка ([`ConnectBudget::Attempt`](crate::ConnectBudget::Attempt)) у
+    /// занятого сервера даёт [`Error::Busy`], без сервера — [`Error::NotFound`].
     pub fn connect_when_available(
         name: &str,
-        options: super::ClientConnectOptions,
-        budget: super::ConnectBudget,
+        options: ClientConnectOptions,
+        budget: ConnectBudget,
         cancel: Option<&CancellationToken>,
     ) -> Result<Self> {
         let name = CString::new(name)?;
+        let raw = options.raw()?;
         let timeout = budget.milliseconds()?;
-        let security = options.security.raw()?;
-        let fallback = match options.discovery_fallback {
-            None => xipc_sys::INFINITE,
-            Some(duration) if duration.is_zero() => return Err(Error::InvalidConfig),
-            Some(duration) => Wait::For(duration).milliseconds()?,
-        };
-        let raw = xipc_sys::ClientWaitOptions {
-            handshake_timeout_ms: Wait::For(options.handshake_timeout).milliseconds()?,
-            retry_delay_ms: retry_milliseconds(options.retry_delay)?,
-            discovery_fallback_ms: fallback,
-            security: &raw const security,
-            ns: options
-                .namespace
-                .as_ref()
-                .map_or(std::ptr::null(), PrivateNamespace::raw),
-        };
-        let mut conn = Owned::new(options.namespace)?;
-        // SAFETY: нулевой уникальный conn, параметры/строка/токен живы весь
-        // вызов, namespace удерживается conn; discovery выполняет только C.
+        let conn = Owned::new()?;
+        // SAFETY: нулевой уникальный conn; строка, параметры с пространством и
+        // токен живы весь вызов, C их не сохраняет.
         let code = unsafe {
             xipc_sys::xipc_client_connect_wait(
                 conn.ptr.as_ptr(),
@@ -224,164 +240,163 @@ impl Client {
                 CancellationToken::handle(cancel),
             )
         };
-        conn.status(code)?;
+        occupied(conn.status(code))?;
         Ok(Self(conn))
     }
 
-    /// Зарегистрироваться в Dispatch и получить выделенное соединение.
-    /// Имя клиента C сокращает до 64 байт на границе символа UTF-8.
+    /// Зарегистрироваться в [`DispatchServer`](crate::DispatchServer) и
+    /// подключиться к нему. Имя клиента C сокращает до 64 байт на границе символа
+    /// UTF-8.
+    ///
+    /// [`Error::Rejected`] — приложение сервера отказало или не смогло решить.
+    /// Когда мест нет, поведение задаёт
+    /// [`when_full`](crate::DispatchClientOptions::when_full).
     pub fn connect_dispatch(
         lobby: &str,
         revision: u16,
         client_name: &str,
-        options: super::DispatchClientOptions,
+        options: DispatchClientOptions,
+        budget: ConnectBudget,
         cancel: Option<&CancellationToken>,
-    ) -> Result<(Self, super::DispatchConnectionInfo)> {
+    ) -> Result<(Self, DispatchConnectionInfo)> {
         let lobby = CString::new(lobby)?;
         let client_name = CString::new(client_name)?;
-        let raw = xipc_sys::DispatchClientOptions {
-            lobby_timeout_ms: options.lobby_timeout.milliseconds()?,
-            response_timeout_ms: options.response_timeout.milliseconds()?,
-            channel_timeout_ms: options.channel_timeout.milliseconds()?,
-            security: options.security.raw()?,
-            ns: options
-                .namespace
-                .as_ref()
-                .map_or(std::ptr::null(), PrivateNamespace::raw),
-        };
-        let mut conn = Owned::new(options.namespace)?;
+        let raw = options.raw()?;
+        let timeout = budget.milliseconds()?;
+        let conn = Owned::new()?;
         let mut id = 0;
-        let mut channel_name = [0_u8; xipc_sys::DISPATCH_MAX_NAME as usize + 1];
-        // SAFETY: нулевой уникальный conn, живые C-строки/параметры/токен;
-        // выходной массив имеет требуемый C размер: предел имени и NUL. C не сохраняет указатели.
+        // SAFETY: нулевой уникальный conn; строки, параметры с пространством и
+        // токен живы весь вызов, id доступен для записи. C адресов не сохраняет.
         let code = unsafe {
             xipc_sys::xipc_dispatch_connect(
+                conn.ptr.as_ptr(),
                 lobby.as_ptr(),
                 revision,
                 client_name.as_ptr(),
                 &raw const raw,
+                timeout,
                 CancellationToken::handle(cancel),
-                conn.ptr.as_ptr(),
                 &raw mut id,
-                channel_name.as_mut_ptr().cast(),
             )
         };
         conn.status(code)?;
-        let end = channel_name
-            .iter()
-            .position(|&b| b == 0)
-            .ok_or(Error::InvalidCoreResult)?;
-        if id == 0 || end == 0 {
-            return Err(Error::InvalidCoreResult);
-        }
-        let channel_name = std::str::from_utf8(&channel_name[..end])
-            .map_err(|_| Error::InvalidCoreResult)?
-            .to_owned();
-        Ok((
-            Self(conn),
-            super::DispatchConnectionInfo {
-                client_id: id,
-                channel_name,
-            },
-        ))
+        // SAFETY: подключённый conn, которым владеет только этот вызов.
+        let instance = unsafe { xipc_sys::xipc_conn_server_instance(conn.ptr.as_ptr()) };
+        Ok((Self(conn), connection_info(id, instance)))
     }
 
-    /// Занять свободный слот Multi. Полученный клиент владеет заявкой до Drop.
-    /// Возвращённый номер слота служит диагностике, а не идентификатором сессии.
+    /// Подключиться к [`MultiServer`](crate::MultiServer). Место выбирает сервер.
     ///
-    /// Слот, которым нельзя воспользоваться, не закрывает доступ к следующим.
-    /// Если подключиться не удалось: `AccessDenied` или `KernelCall`, когда
-    /// какой-то слот не открылся и мог быть свободен; `NoFreeSlot`, когда
-    /// остальные заняты; причина первого слота (`ObjectTypeMismatch`,
-    /// `VersionMismatch`, `NotReady`, `Corrupted`), когда непригодны все;
-    /// `NotFound`, когда слота 0 нет или канал первого непригодного слота ещё
-    /// создаётся (секция уже опубликована, события — нет).
+    /// Номер места служит только показу: его прочли из общей памяти без проверки.
+    /// Не берите его индексом и не считайте идентификатором сессии.
     pub fn connect_multi(
         base: &str,
-        options: super::MultiClientOptions,
-        budget: super::ConnectBudget,
+        options: ClientConnectOptions,
+        budget: ConnectBudget,
         cancel: Option<&CancellationToken>,
     ) -> Result<(Self, u32)> {
         let base = CString::new(base)?;
-        let ms = budget.milliseconds()?;
-        let security = options.security.raw()?;
-        let discovery_fallback_ms = match options.discovery_fallback {
-            None => xipc_sys::INFINITE,
-            Some(duration) if duration.is_zero() => return Err(Error::InvalidConfig),
-            Some(duration) => Wait::For(duration).milliseconds()?,
-        };
-        let raw = xipc_sys::MultiClientOptions {
-            slot_timeout_ms: Wait::For(options.handshake_timeout).milliseconds()?,
-            retry_delay_ms: retry_milliseconds(options.retry_delay)?,
-            ns: options
-                .namespace
-                .as_ref()
-                .map_or(std::ptr::null(), PrivateNamespace::raw),
-            discovery_fallback_ms,
-            security: &raw const security,
-        };
-        let mut conn = Owned::new(options.namespace)?;
+        let raw = options.raw()?;
+        let timeout = budget.milliseconds()?;
+        let conn = Owned::new()?;
         let mut slot = xipc_sys::MULTI_NO_SLOT;
-        // SAFETY: уникальный нулевой conn, строки/параметры/токен живы весь
-        // вызов. Namespace удерживается conn, claim освобождается C free.
+        // SAFETY: нулевой уникальный conn; строка, параметры с пространством и
+        // токен живы весь вызов, slot доступен для записи. C адресов не сохраняет.
         let code = unsafe {
             xipc_sys::xipc_multi_client_connect(
                 conn.ptr.as_ptr(),
                 base.as_ptr(),
                 &raw const raw,
-                ms,
+                timeout,
                 CancellationToken::handle(cancel),
                 &raw mut slot,
             )
         };
         conn.status(code)?;
-        if slot >= xipc_sys::MULTI_MAX_SLOTS {
-            return Err(Error::InvalidCoreResult);
-        }
         Ok((Self(conn), slot))
     }
 
-    /// Одна попытка соединения. Имя проверяет C-ядро; NUL отвергается Rust.
-    /// Остановка сервера во время рукопожатия даёт [`Error::Disconnected`]
-    /// сразу, не дожидаясь `wait`.
-    pub fn connect(name: &str, wait: Wait, cancel: Option<&CancellationToken>) -> Result<Self> {
-        Self::connect_with_namespace(name, None, wait, cancel)
+    /// Одна попытка подключения к [`Server`]. Имя проверяет C-ядро; NUL
+    /// отвергается Rust.
+    ///
+    /// Нет сервера, он умер или остановился до ответа — [`Error::NotFound`], место
+    /// занято — [`Error::Busy`]; оба сразу. `handshake_timeout`, от 1 мс до 10
+    /// минут, — сколько ждать ответа живого сервера: он отвечает в `accept`.
+    /// Другие значения — [`Error::InvalidArgument`]. Кто готов ждать дольше,
+    /// берёт [`Self::connect_when_available`].
+    pub fn connect(
+        name: &str,
+        trust: ServerTrust,
+        handshake_timeout: Duration,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Self> {
+        Self::connect_once(name, None, trust, handshake_timeout, cancel)
     }
-    /// Соединиться в пространстве имён и удерживать его до закрытия канала.
+    /// То же в приватном пространстве. Описание после вызова не нужно.
     pub fn connect_in(
         name: &str,
         namespace: &PrivateNamespace,
-        wait: Wait,
+        trust: ServerTrust,
+        handshake_timeout: Duration,
         cancel: Option<&CancellationToken>,
     ) -> Result<Self> {
-        Self::connect_with_namespace(name, Some(namespace.clone()), wait, cancel)
+        Self::connect_once(name, Some(namespace), trust, handshake_timeout, cancel)
     }
-    fn connect_with_namespace(
+    fn connect_once(
         name: &str,
-        namespace: Option<PrivateNamespace>,
-        wait: Wait,
+        namespace: Option<&PrivateNamespace>,
+        trust: ServerTrust,
+        handshake_timeout: Duration,
         cancel: Option<&CancellationToken>,
     ) -> Result<Self> {
         let name = CString::new(name)?;
-        let ms = wait.milliseconds()?;
-        let mut conn = Owned::new(namespace)?;
-        let ns = conn
-            .namespace
-            .as_ref()
-            .map_or(std::ptr::null(), PrivateNamespace::raw);
-        // SAFETY: C-строка, уникальный нулевой conn; namespace удерживается conn;
-        // заимствованный cancel держит событие живым всё рукопожатие.
+        let timeout = protocol_milliseconds(handshake_timeout)?;
+        let trust = trust.raw();
+        #[cfg(test)]
+        tests::PASSED.set(Some(trust));
+        let conn = Owned::new()?;
+        // SAFETY: нулевой уникальный conn; строка, пространство и токен
+        // заимствованы на весь вызов, C их не сохраняет.
         let code = unsafe {
             xipc_sys::xipc_client_connect(
                 conn.ptr.as_ptr(),
                 name.as_ptr(),
-                ns,
-                ms,
+                PrivateNamespace::raw_or_null(namespace),
+                trust,
+                timeout,
                 CancellationToken::handle(cancel),
             )
         };
-        conn.status(code)?;
+        occupied(conn.status(code))?;
         Ok(Self(conn))
+    }
+
+    /// Запуск сервера, который принял это подключение, для
+    /// [`ServerWatch::wait_gone`](crate::ServerWatch::wait_gone).
+    ///
+    /// Известен всё время, пока жив `Client`, и после конца сессии тоже: сервер
+    /// отказал или упал — ждать надо конца именно этого запуска, хотя под тем же
+    /// именем мог появиться следующий. [`ServerWatch::current`] назвал бы уже его.
+    /// None означал бы, что сессии ещё не было; у подключённого клиента его нет.
+    ///
+    /// Если соединение уходит в [`ClientWorker`](crate::ClientWorker), возьмите номер
+    /// до этого.
+    ///
+    /// [`ServerWatch::current`]: crate::ServerWatch::current
+    pub fn server_instance(&self) -> Option<ServerInstance> {
+        // SAFETY: C только читает живой объект; тип не Sync, а изменяющие вызовы
+        // требуют &mut self, поэтому одновременных нет.
+        let instance = unsafe { xipc_sys::xipc_conn_server_instance(self.0.ptr.as_ptr()) };
+        (instance != 0).then_some(ServerInstance(instance))
+    }
+}
+
+/// `client_id` прочитан из памяти, куда может писать любой допущенный клиент,
+/// поэтому ноль — не нарушение ABI, а чужая запись, и сессии она не касается.
+const fn connection_info(client_id: u32, instance: u64) -> DispatchConnectionInfo {
+    DispatchConnectionInfo {
+        client_id,
+        server: ServerInstance(instance),
     }
 }
 
@@ -397,13 +412,22 @@ impl Client {
 #[derive(Debug)]
 pub struct Server(Owned);
 impl Server {
-    /// Создать именованный канал. Политика по умолчанию ограничена пользователем.
+    /// Занять имя канала. Политика по умолчанию ограничена пользователем.
+    ///
+    /// Живой сервер под этим именем — [`Error::NameCollision`] сразу. Сразу после
+    /// гибели прежнего вызов ждёт, пока исчезнут его объекты: обычно 10 мс, в
+    /// худшем случае 6,3 с, а в приватном пространстве и дольше. Отменить это
+    /// нельзя: не вызывайте `bind` из потока, которому нельзя стоять.
+    ///
+    /// `NameCollision` бывает и без второго сервера: копию описателя прежнего ещё
+    /// держит другой процесс, например монитор, или прежний умирает, а открыть его
+    /// нельзя. Помогает повтор чуть позже.
     pub fn bind(name: &str, config: ChannelConfig) -> Result<Self> {
         let name = CString::new(name)?;
         let raw_config = config.raw()?;
-        let mut conn = Owned::new(config.namespace)?;
-        // SAFETY: C-строка и уникальный conn живут весь вызов; namespace
-        // удерживается conn до закрытия всех заимствующих его C-объектов.
+        let conn = Owned::new()?;
+        // SAFETY: нулевой уникальный conn; строка и параметры с пространством и
+        // дескриптором живы весь вызов, C их не сохраняет.
         let code = unsafe {
             xipc_sys::xipc_server_start(conn.ptr.as_ptr(), name.as_ptr(), &raw const raw_config)
         };
@@ -411,7 +435,12 @@ impl Server {
         Ok(Self(conn))
     }
     /// Принять клиента. Пока Session жива, повторный accept и Drop сервера недоступны.
-    /// Уже зафиксированное рукопожатие может выиграть гонку с отменой.
+    /// Уже пришедший клиент выигрывает и у отмены, и у срока.
+    ///
+    /// Пока не хватает памяти на место для следующего клиента, вместо `Timeout`
+    /// приходит [`Error::Allocation`] (исчерпана куча процесса) или
+    /// [`Error::KernelCall`] (отказала система); при [`Wait::Infinite`] — примерно
+    /// через 1,5 с. Следующий вызов продолжает попытки, не чаще раза в секунду.
     ///
     /// Сессию, оставленную через [`std::mem::forget`], новый accept завершает
     /// так же, как её Drop: клиент получает отключение.
@@ -462,7 +491,7 @@ pub struct Session<'server>(&'server mut Owned);
 impl Drop for Session<'_> {
     fn drop(&mut self) {
         // SAFETY: заимствование удерживает сервер и эксклюзивно владеет сессией.
-        // Уже завершившаяся сессия даёт NOT_CONNECTED; повторный close безопасен.
+        // Сессию, которую уже отпустили, C узнаёт сам и ничего не делает.
         unsafe { xipc_sys::xipc_server_disconnect(self.0.ptr.as_ptr()) };
     }
 }
@@ -483,29 +512,46 @@ macro_rules! channel_methods {
             self.0
                 .activity(pending, wait, cancel.map(AsHandle::as_handle))
         }
-        /// Известное C-ядру состояние текущей сессии.
-        pub fn is_connected(&mut self) -> bool {
-            // SAFETY: эксклюзивное обращение к живому C-объекту.
+        /// Жива ли сессия, насколько это известно. Уход пира виден сразу, и
+        /// тогда false не означает, что всё прочитано. Смерть его процесса — только
+        /// после ожидания или [`Self::check_peer`].
+        pub fn is_connected(&self) -> bool {
+            // SAFETY: C только читает живой объект; тип не Sync, а изменяющие
+            // вызовы требуют &mut self, поэтому одновременных нет.
             unsafe { xipc_sys::xipc_is_connected(self.0.ptr.as_ptr()) }
         }
-        /// Собственная копия раскладки; None, когда C уже освободил канал.
-        pub fn layout(&mut self) -> Option<super::Layout> {
-            // SAFETY: C возвращает свой layout либо NULL; &mut не допускает
-            // изменения conn до завершения копирования простой repr(C)-структуры.
+        /// Спросить, на месте ли пир, не дожидаясь ничего и не читая. Нужен тому,
+        /// кто только отправляет: отправка смерти процесса не замечает.
+        ///
+        /// [`Error::SendClosed`] — пир ушёл или умер, но есть что прочесть;
+        /// [`Error::Disconnected`] — читать больше нечего. Процесс, который нельзя
+        /// открыть, проверяется раз в 3 с и до того считается живым.
+        pub fn check_peer(&mut self) -> Result<()> {
+            // SAFETY: эксклюзивный живой conn.
+            let code = unsafe { xipc_sys::xipc_conn_check_peer(self.0.ptr.as_ptr()) };
+            self.0.status(code)
+        }
+        /// Собственная копия раскладки; None, когда C уже освободил канал. У
+        /// клиента она в пределах протокола, но прочитана из общей памяти, где её
+        /// мог изменить другой допущенный клиент.
+        pub fn layout(&self) -> Option<super::Layout> {
+            // SAFETY: C возвращает свой layout либо NULL; тип не Sync, и &self не
+            // даёт изменить conn до конца копирования простой repr(C)-структуры.
             let ptr = unsafe { xipc_sys::xipc_conn_layout(self.0.ptr.as_ptr()) };
-            // SAFETY: непустой указатель C валиден весь этот эксклюзивный вызов.
+            // SAFETY: непустой указатель C валиден, пока conn заимствован.
             unsafe { ptr.as_ref() }.copied()
         }
-        /// PID пира из C-ядра (сам по себе не является аутентификацией).
-        pub fn peer_pid(&mut self) -> Option<u32> {
-            // SAFETY: эксклюзивный живой C-объект; возвращается число по значению.
+        /// PID пира; None — процесс нельзя открыть. Не подтверждает, кто это: на
+        /// стороне сервера его назвал сам клиент.
+        pub fn peer_pid(&self) -> Option<u32> {
+            // SAFETY: C только читает живой объект, число возвращается по значению.
             let pid = unsafe { xipc_sys::xipc_peer_pid(self.0.ptr.as_ptr()) };
             (pid != 0).then_some(pid)
         }
         /// Дождаться места для конкретного сообщения без таймерного опроса;
         /// только если процесс пира нельзя открыть, раз в 3 с проверяется,
         /// жив ли он (см. `wait_readable`).
-        /// При уходе пира его последние входящие кадры ещё можно прочитать.
+        /// Уход и смерть пира дают те же ответы, что у [`Self::check_peer`].
         /// Порча кольца завершает сессию и возвращает Corrupted.
         pub fn wait_for_space(
             &mut self,
@@ -528,21 +574,21 @@ macro_rules! channel_methods {
             self.0.status(code)
         }
         /// Отправить без потери старых сообщений; Full означает отсутствие места.
-        /// Disconnected означает, что пир ушёл, но не что его последние сообщения
-        /// прочитаны: дочитайте их через receive_into, пока и он не вернёт
-        /// Disconnected.
+        /// После ухода пира: SendClosed, пока его последние сообщения не прочитаны
+        /// (дочитайте их через receive_into), затем Disconnected. Смерть процесса
+        /// отправка не замечает, см. [`Self::check_peer`].
         pub fn try_send(&mut self, message: &[u8]) -> Result<()> {
             self.0.try_send(message)
         }
         /// Явно разрешить вытеснение старых сообщений; вернуть их количество.
-        /// Disconnected означает то же, что у try_send.
+        /// После ухода пира — то же, что у try_send.
         pub fn send_overwriting(&mut self, message: &[u8]) -> Result<u32> {
             self.0.overwrite(message)
         }
         /// Прочитать кадр в буфер. BufferTooSmall сохраняет кадр для повтора.
         /// Empty не доказывает, что пир на месте: его уход или смерть замечают
-        /// ожидания (wait_readable, wait_activity). Session, которая только
-        /// опрашивает receive_into и try_send, может не узнать об этом никогда.
+        /// ожидания (wait_readable, wait_activity) и check_peer. Кто только
+        /// опрашивает receive_into и try_send, о смерти пира не узнает никогда.
         /// Не доказывает Empty и пустоты кольца: если пир всё время двигает
         /// позиции (в том числе честно вытесняет на полной скорости), чтение
         /// сдаётся, а следующее ожидание возвращается сразу.
@@ -555,7 +601,8 @@ macro_rules! channel_methods {
         /// отмену проверяйте и в своём цикле.
         /// Если процесс пира нельзя открыть, о его смерти сигналить нечему: C-ядро
         /// просыпается раз в 3 с и проверяет PID. В остальных сессиях ожидание
-        /// прерывают только события.
+        /// прерывают только события. KernelCall сессию не завершает: ожидание
+        /// можно повторить, но не бесконечно.
         pub fn wait_readable(
             &mut self,
             wait: Wait,
@@ -570,4 +617,116 @@ impl Client {
 }
 impl Session<'_> {
     channel_methods!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const LIMIT: Duration = Duration::from_secs(5);
+    thread_local! {
+        /// Доверие, с которым последнее подключение обратилось к C.
+        pub(super) static PASSED: Cell<Option<xipc_sys::Trust>> =
+            const { Cell::new(None) };
+    }
+
+    /// Отличить одно доверие от другого по ответу сервера может только второй
+    /// пользователь, поэтому сверяется само переданное значение.
+    #[test]
+    fn the_trust_of_the_caller_reaches_the_core() {
+        let name = format!("xshm_unit_trust_{}", std::process::id());
+        let namespace = PrivateNamespace::open(&name).unwrap();
+        for trust in [ServerTrust::SameUser, ServerTrust::AnyUser] {
+            let result = Client::connect(&name, trust, LIMIT, None);
+            assert!(matches!(result, Err(Error::NotFound)), "{result:?}");
+            assert_eq!(PASSED.take(), Some(trust.raw()));
+            let result = Client::connect_in(&name, &namespace, trust, LIMIT, None);
+            assert!(result.is_err());
+            assert_eq!(PASSED.take(), Some(trust.raw()));
+        }
+    }
+
+    fn pair(name: &str) -> (Server, Client) {
+        let name = format!("xshm_unit_{name}_{}", std::process::id());
+        let mut server = Server::bind(&name, ChannelConfig::default()).unwrap();
+        let connecting =
+            std::thread::spawn(move || Client::connect(&name, ServerTrust::default(), LIMIT, None));
+        // Сессия забыта, а не закрыта: иначе её Drop отключил бы клиента.
+        std::mem::forget(server.accept(Wait::For(LIMIT), None).unwrap());
+        (server, connecting.join().unwrap().unwrap())
+    }
+
+    /// NTSTATUS отказа ожидания доходит от C, а сам отказ сессию не кончает.
+    #[test]
+    fn a_failed_wait_names_the_reason_and_leaves_the_session() {
+        const ACCESS_DENIED: i32 = 0xC000_0022_u32.cast_signed();
+        let (server, mut client) = pair("failed_wait");
+        let file = std::fs::File::open("Cargo.toml").unwrap();
+        let unwaitable = no_synchronize(file.as_handle());
+        let result = client.0.activity(
+            None,
+            Wait::For(Duration::from_millis(50)),
+            Some(unwaitable.as_handle()),
+        );
+        assert!(
+            matches!(result, Err(Error::KernelCall { status }) if status == ACCESS_DENIED),
+            "{result:?}"
+        );
+        assert!(client.is_connected());
+        client.try_send(b"alive").unwrap();
+        drop(server);
+    }
+
+    /// Копия HANDLE без права SYNCHRONIZE.
+    fn no_synchronize(handle: BorrowedHandle<'_>) -> std::os::windows::io::OwnedHandle {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        const READ_CONTROL: u32 = 0x0002_0000;
+        #[link(name = "kernel32")]
+        // SAFETY: стандартные Windows ABI-сигнатуры, только для этого теста.
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn DuplicateHandle(
+                source_process: *mut std::ffi::c_void,
+                source: *mut std::ffi::c_void,
+                target_process: *mut std::ffi::c_void,
+                target: *mut *mut std::ffi::c_void,
+                access: u32,
+                inherit: i32,
+                options: u32,
+            ) -> i32;
+        }
+        // SAFETY: предусловий нет, это псевдо-HANDLE.
+        let process = unsafe { GetCurrentProcess() };
+        let mut target = std::ptr::null_mut();
+        // SAFETY: источник заимствован на весь вызов, target доступен для записи.
+        let done = unsafe {
+            DuplicateHandle(
+                process,
+                handle.as_raw_handle(),
+                process,
+                &raw mut target,
+                READ_CONTROL,
+                0,
+                0,
+            )
+        };
+        assert_ne!(done, 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: успешный DuplicateHandle отдал новый HANDLE, владелец один.
+        unsafe { OwnedHandle::from_raw_handle(target) }
+    }
+
+    #[test]
+    fn a_full_single_is_busy_and_nothing_else_changes() {
+        assert!(matches!(occupied(Err(Error::NoFreeSlot)), Err(Error::Busy)));
+        assert!(matches!(
+            occupied(Err(Error::NotFound)),
+            Err(Error::NotFound)
+        ));
+        assert!(occupied(Ok(())).is_ok());
+    }
+
+    #[test]
+    fn a_forged_client_id_is_no_failure_of_the_core() {
+        let info = connection_info(0, 7);
+        assert_eq!((info.client_id, info.server), (0, ServerInstance(7)));
+    }
 }

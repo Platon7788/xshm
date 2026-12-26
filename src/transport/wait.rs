@@ -7,7 +7,12 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 /// Дождаться любого объекта. При нескольких сигналах выигрывает меньший
-/// индекс. Не более 64 объектов; пустой список возвращает Timeout.
+/// индекс. Не более 64 объектов; пустой список сразу возвращает Timeout, и при
+/// [`Wait::Infinite`]: дождаться там нечего.
+///
+/// Мьютекс, чей владелец умер, не отпустив его, даёт
+/// [`Error::KernelCall`] со `status` 0x80 + индекс, а не индекс. Вызывающий поток
+/// при этом стал его владельцем и обязан его отпустить.
 pub fn wait_any(objects: &[&dyn AsHandle], wait: Wait) -> Result<usize> {
     let timeout = wait.milliseconds()?;
     // MAXIMUM_WAIT_OBJECTS: предел самой Windows, константы xipc для него нет.
@@ -18,12 +23,21 @@ pub fn wait_any(objects: &[&dyn AsHandle], wait: Wait) -> Result<usize> {
     for (handle, object) in handles.iter_mut().zip(objects) {
         *handle = object.as_handle().as_raw_handle();
     }
+    let mut status = 0;
     // SAFETY: каждый объект заимствован на весь вызов, AsHandle обещает живой
-    // HANDLE. C не сохраняет массив и читает только проверенное число элементов.
-    let code = unsafe { xipc_sys::xipc_wait_any(handles.as_ptr(), objects.len() as u32, timeout) };
+    // HANDLE. C не сохраняет массив и читает только проверенное число элементов;
+    // status доступен для записи до возврата.
+    let code = unsafe {
+        xipc_sys::xipc_wait_any(
+            handles.as_ptr(),
+            objects.len() as u32,
+            timeout,
+            &raw mut status,
+        )
+    };
     match code {
         -1 => Err(Error::Timeout),
-        -2 => Err(Error::KernelCall),
+        -2 => Err(Error::KernelCall { status }),
         code => usize::try_from(code)
             .ok()
             .filter(|&index| index < objects.len())
@@ -81,8 +95,11 @@ impl ProcessExit {
     /// Открыть процесс для ожидания завершения, с проверкой доступа в C.
     pub fn open(pid: u32) -> Result<Self> {
         let mut handle = std::ptr::null_mut();
-        // SAFETY: выходной указатель доступен для записи на всё время вызова.
-        check(unsafe { xipc_sys::xipc_process_exit_open(pid, &raw mut handle) })?;
+        let mut status = 0;
+        // SAFETY: оба выходных адреса доступны для записи на всё время вызова.
+        let code =
+            unsafe { xipc_sys::xipc_process_exit_open(pid, &raw mut handle, &raw mut status) };
+        check(code, || status)?;
         let handle = NonNull::new(handle).ok_or(Error::InvalidCoreResult)?;
         Ok(Self(Arc::new(OwnedProcess(handle))))
     }

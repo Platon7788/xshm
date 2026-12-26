@@ -31,13 +31,13 @@ pub struct Counts {
 /// Закреплённый состав `src/lib.rs`. Удалённое объявление C не заметит: там
 /// функций больше, чем нужно Rust. Менять вместе с `src/lib.rs`.
 pub const EXPECTED: Counts = Counts {
-    constants: 48,
-    enums: 5,
-    opaque: 7,
+    constants: 62,
+    enums: 9,
+    opaque: 6,
     structs: 12,
     fields: 54,
     callbacks: 1,
-    functions: 59,
+    functions: 70,
 };
 
 /// Проверки для компилятора C и для rustc.
@@ -54,12 +54,16 @@ pub struct Checks {
 const CHAR_ARRAYS: [(&str, &str); 1] = [("Registration", "name")];
 
 /// Перечисление, модуль с его кодами и номер имени из [`c_constants`].
-const ENUM_CODES: [(&str, &str, usize); 5] = [
+const ENUM_CODES: [(&str, &str, usize); 9] = [
     ("Status", "status", 0),
     ("DisconnectReason", "reason", 0),
     ("SecurityKind", "security", 0),
     ("MultiEventKind", "event", 0),
     ("DispatchEventKind", "event", 1),
+    ("Trust", "trust", 0),
+    ("WhenFull", "when_full", 0),
+    ("AdmitVerdict", "verdict", 0),
+    ("ServerKind", "server_kind", 0),
 ];
 
 const FFI_USE: &str = "ffi :: { c_char , c_void } ;";
@@ -424,22 +428,26 @@ impl<'a> Parser<'a> {
 /// Размер и выравнивание.
 type Layout = (usize, usize);
 
-/// Скаляры, допустимые по значению.
+/// Скаляры, допустимые по значению. Выравнивание равно размеру: в структурах
+/// MSVC выравнивает `uint64_t` на 8 и на x86.
 fn scalar(name: &str) -> Option<(&'static str, usize)> {
     Some(match name {
         "bool" => ("bool", 1),
         "u8" => ("uint8_t", 1),
         "u16" => ("uint16_t", 2),
         "u32" => ("uint32_t", 4),
+        "u64" => ("uint64_t", 8),
         "i32" => ("int32_t", 4),
         _ => return None,
     })
 }
 
-/// `DispatchOptions` → `xipc_dispatch_options`.
+/// `DispatchOptions` → `xipc_dispatch_options`. Два имени в Rust короче, чем в C.
 fn c_name(rust: &str) -> String {
-    if rust == "Dispatch" {
-        return "xipc_dispatch_server".to_owned();
+    match rust {
+        "Dispatch" => return "xipc_dispatch_server".to_owned(),
+        "Trust" => return "xipc_server_trust".to_owned(),
+        _ => {}
     }
     let mut name = "xipc".to_owned();
     for symbol in rust.chars() {
@@ -460,6 +468,12 @@ fn c_constants(module: &str, name: &str) -> Option<Vec<String>> {
         "reason" => vec![format!("XIPC_DISC_{name}")],
         "security" => vec![format!("XIPC_SECURITY_{name}")],
         "ready" => vec![format!("XIPC_READY_{name}")],
+        "trust" => vec![format!("XIPC_TRUST_{name}")],
+        "when_full" => vec![format!("XIPC_WHEN_FULL_{name}")],
+        "server_kind" => vec![format!("XIPC_SERVER_{name}")],
+        // Общей приставки в C нет: XIPC_ADMIT_ERROR, но XIPC_ADMIT и XIPC_REJECT.
+        "verdict" if name == "ERROR" => vec!["XIPC_ADMIT_ERROR".to_owned()],
+        "verdict" => vec![format!("XIPC_{name}")],
         "event" => {
             let client = matches!(name, "CONNECT" | "DISCONNECT");
             let prefix = if client { "CLIENT_" } else { "" };
@@ -638,8 +652,10 @@ pub fn generate(source: &str, pointer: usize) -> Result<Checks> {
     }
     for name in &found.opaque {
         let c = c_name(name.text);
+        // Через указатель: Multi, Dispatch, Beacon и ServerWatch в C — неполные
+        // типы, размера у них нет.
         check(
-            format!("sizeof({c}) > 0"),
+            format!("sizeof({c}*) == {pointer}"),
             name.line,
             format!("{c} is missing"),
         );

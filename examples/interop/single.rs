@@ -12,22 +12,18 @@ struct Side<'a> {
 }
 impl Side<'_> {
     fn connect(name: &str, args: &Args) -> TestResult<Self> {
-        let started = Instant::now();
         let options = ClientConnectOptions {
-            namespace: namespace(args, false)?,
+            namespace: namespace(args)?,
             discovery_fallback: None,
             ..ClientConnectOptions::default()
         };
-        let mut client = checked(Client::connect_when_available(
+        let client = checked(Client::connect_when_available(
             name,
             options,
             ConnectBudget::For(Duration::from_secs(25)),
             None,
         ))?;
         let layout = client.layout().ok_or("missing layout")?;
-        if args.busy {
-            out(&format!("INFO busy_ms={}", started.elapsed().as_millis()));
-        }
         out("READY");
         out(&format!(
             "INFO layout={}:{}:{}/{}:{}:{}",
@@ -59,6 +55,7 @@ impl Side<'_> {
         }) as usize
     }
     fn send(&mut self, bytes: &[u8]) -> Result<()> {
+        progress();
         match &mut self.link {
             Link::Client(c) => c.try_send(bytes),
             Link::Server(s) => s.try_send(bytes),
@@ -86,6 +83,7 @@ impl Side<'_> {
         }
     }
     fn recv(&mut self, buf: &mut [u8]) -> Result<usize> {
+        progress();
         loop {
             let result = match &mut self.link {
                 Link::Client(c) => c.receive_into(buf),
@@ -209,11 +207,16 @@ fn exercise(side: &mut Side<'_>, scenario: &str, args: &Args) -> TestResult {
                 count += 1;
             }
             Err(Error::Disconnected(reason)) => break reason,
+            // Порчу нашли здесь: сессия кончилась, причину назовёт следующее чтение.
+            Err(Error::Corrupted) if auto => {
+                out("INFO err=Corrupted");
+                match side.recv(&mut buf) {
+                    Err(Error::Disconnected(reason)) => break reason,
+                    other => return Err(format!("after Corrupted: {other:?}")),
+                }
+            }
             Err(error) => {
                 out(&format!("INFO err={}", err_name(&error)));
-                if auto && args.expect == "Error" {
-                    break DisconnectReason::Error;
-                }
                 return Err(error.to_string());
             }
         }
@@ -246,31 +249,62 @@ fn exercise(side: &mut Side<'_>, scenario: &str, args: &Args) -> TestResult {
     }
     Ok(())
 }
+/// Опечатка в имени не должна исполнить похожий сценарий и пройти.
+fn is_known(scenario: &str) -> bool {
+    let both = scenario
+        .strip_prefix("server-")
+        .or_else(|| scenario.strip_prefix("client-"));
+    matches!(
+        both,
+        Some(
+            "echo"
+                | "hold"
+                | "die"
+                | "expect-death"
+                | "farewell"
+                | "lossless-sink"
+                | "lossless-source"
+                | "stall-leave"
+                | "fill-wait"
+        )
+    ) || matches!(
+        scenario,
+        "server-sessions"
+            | "client-ping"
+            | "client-hello-die"
+            | "client-expect-err"
+            | "auto-server-echo"
+            | "auto-client-echo"
+            | "ns-server"
+            | "ns-client"
+    )
+}
 pub(super) fn run(scenario: &str, name: &str, args: &Args) -> TestResult {
+    if !is_known(scenario) {
+        return Err(format!("unknown scenario {scenario}"));
+    }
     if scenario == "client-hello-die" {
         let name = name.to_owned();
-        thread::spawn(move || {
-            let _attempt = Client::connect(&name, Wait::For(Duration::from_secs(30)), None);
+        die_in_handshake(move || {
+            Client::connect(&name, ServerTrust::SameUser, Duration::from_secs(30), None)
         });
-        thread::sleep(Duration::from_millis(500));
-        out("INFO hello=1");
-        std::process::exit(9);
     }
-    if scenario == "client-expect-busy" || scenario == "client-expect-err" {
-        let expected = if scenario == "client-expect-busy" {
-            "AlreadyConnected"
-        } else {
-            &args.expect
+    if scenario == "client-expect-err" {
+        let limit = Duration::from_secs(5);
+        let trust = ServerTrust::SameUser;
+        let result = match namespace(args)? {
+            Some(namespace) => Client::connect_in(name, &namespace, trust, limit, None),
+            None => Client::connect(name, trust, limit, None),
         };
-        match Client::connect(name, Wait::For(Duration::from_secs(2)), None) {
+        match result {
             Ok(_) => Err("unexpected connection".into()),
             Err(error) => {
                 let got = err_name(&error);
                 out(&format!("INFO err={got}"));
-                if got == expected {
+                if got == args.expect {
                     Ok(())
                 } else {
-                    Err(format!("expected {expected}, got {got}"))
+                    Err(format!("expected {}, got {got}", args.expect))
                 }
             }
         }
@@ -282,24 +316,19 @@ pub(super) fn run(scenario: &str, name: &str, args: &Args) -> TestResult {
             name,
             ChannelConfig {
                 layout: args.layout,
-                namespace: namespace(args, true)?,
+                namespace: namespace(args)?,
                 ..ChannelConfig::default()
             },
         ))?;
         out("READY");
+        wait_for_release(args)?;
         let count = if scenario == "server-sessions" {
             args.sessions
         } else {
             1
         };
         for index in 1..=count {
-            let mut session = loop {
-                match server.accept(Wait::Infinite, None) {
-                    Ok(session) => break session,
-                    Err(Error::HandshakeFailed) => out("INFO handshake=HandshakeFailed"),
-                    Err(error) => return Err(error.to_string()),
-                }
-            };
+            let session = checked(server.accept(Wait::Infinite, None))?;
             let layout = session.layout().ok_or("missing layout")?;
             out("INFO connected=1");
             if scenario == "server-sessions" {

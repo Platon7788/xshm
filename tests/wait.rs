@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 use xshm::{
     Beacon, CancellationToken, ChannelConfig, Client, ClientConnectOptions, ConnectBudget, Error,
-    ProcessExit, RingConfig, Server, Wait, wait_any,
+    ProcessExit, RingConfig, Server, ServerTrust, Wait, wait_any,
 };
 
 fn name() -> String {
@@ -70,12 +70,41 @@ fn process_exit_pins_identity_and_mixed_wait_uses_first_signalled_index() {
         wait_any(&[], Wait::Immediate),
         Err(Error::Timeout)
     ));
+    // Дождаться там нечего, поэтому и бесконечное ожидание кончается сразу.
+    assert!(matches!(wait_any(&[], Wait::Infinite), Err(Error::Timeout)));
     let object: &dyn std::os::windows::io::AsHandle = &beacon;
     let too_many = vec![object; 65];
     assert!(matches!(
         wait_any(&too_many, Wait::Immediate),
         Err(Error::InvalidArgument)
     ));
+}
+
+/// Отказ системы виден вместе с её кодом: без него непонятно, что чинить.
+#[test]
+fn a_refused_wait_carries_the_ntstatus() {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    const QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STATUS_ACCESS_DENIED: i32 = 0xC000_0022_u32.cast_signed();
+    #[link(name = "kernel32")]
+    // SAFETY: стандартная Windows ABI-сигнатура, только для этого теста.
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+    }
+    // SAFETY: предусловий нет, результат проверен ниже.
+    let process = unsafe { OpenProcess(QUERY_LIMITED_INFORMATION, 0, std::process::id()) };
+    assert!(!process.is_null());
+    // SAFETY: только что открытый HANDLE, другого владельца нет.
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    // Права SYNCHRONIZE у этого HANDLE нет.
+    let result = wait_any(&[&process], Wait::Immediate);
+    assert!(
+        matches!(result, Err(Error::KernelCall { status }) if status == STATUS_ACCESS_DENIED),
+        "{result:?}"
+    );
+    // Несуществующий процесс — не отказ системы.
+    let result = ProcessExit::open(0xFFFF_FFFC).map(drop);
+    assert!(matches!(result, Err(Error::NotFound)), "{result:?}");
 }
 
 #[test]
@@ -99,8 +128,8 @@ fn single_availability_can_start_before_server_and_is_cancellable() {
     });
     barrier.wait();
     let mut server = Server::bind(&name, ChannelConfig::default()).unwrap();
-    let mut session = server.accept(finite(), None).unwrap();
-    let mut client = worker.join().unwrap();
+    let session = server.accept(finite(), None).unwrap();
+    let client = worker.join().unwrap();
     assert!(client.is_connected());
     assert!(session.is_connected());
     assert_eq!(client.peer_pid(), Some(std::process::id()));
@@ -149,7 +178,8 @@ fn single_wait_for_space_preserves_frame_and_resumes_after_peer_reads() {
             assert_eq!(&bytes, expected);
         }
     });
-    let mut client = Client::connect(&name, finite(), None).unwrap();
+    let mut client =
+        Client::connect(&name, ServerTrust::SameUser, Duration::from_secs(5), None).unwrap();
     client.try_send(b"one!").unwrap();
     assert!(matches!(client.try_send(b"two!"), Err(Error::Full)));
     assert!(matches!(

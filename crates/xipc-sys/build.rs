@@ -40,6 +40,9 @@ const ENVIRONMENT: [&str; 25] = [
     "WindowsTargetPlatformVersion",
 ];
 
+/// Наименьшая версия ядра: MAJOR обязан совпасть, остальное — не меньше.
+const MINIMUM: [Option<u32>; 3] = [Some(3), Some(0), Some(0)];
+
 fn run(command: &mut Command) {
     let status = command.status().expect("не удалось запустить CMake");
     assert!(status.success(), "ошибка сборки C ABI: {command:?}");
@@ -110,6 +113,35 @@ fn core_settings(build: &Path) -> String {
     format!("{environment:?}\n{cache}")
 }
 
+/// Остановить сборку на чужом ядре. Без этого сверка объявлений дала бы десятки
+/// ошибок cl, и ни одна не назвала бы причину. Следующий MAJOR вправе сменить и
+/// поведение, которого компилятор не видит. Возвращает объявленную версию.
+fn require_version(include: &Path) -> String {
+    let header = include.join("xipc/types.h");
+    let text = fs::read_to_string(&header)
+        .unwrap_or_else(|error| panic!("нет заголовка xipc {}: {error}", header.display()));
+    let number = |name: &str| {
+        text.lines().find_map(|line| {
+            let mut words = line.split_whitespace();
+            if words.next() == Some("#define") && words.next() == Some(name) {
+                words.next().and_then(|n| n.parse::<u32>().ok())
+            } else {
+                None
+            }
+        })
+    };
+    let version = ["MAJOR", "MINOR", "PATCH"].map(|part| number(&format!("XIPC_VERSION_{part}")));
+    let text = version
+        .map(|part| part.map_or_else(|| "?".into(), |part| part.to_string()))
+        .join(".");
+    assert!(
+        version.iter().all(Option::is_some) && version[0] == MINIMUM[0] && version >= MINIMUM,
+        "нужен xipc 3.0.0 или новее (3.x), а {} объявляет {text}",
+        header.display()
+    );
+    text
+}
+
 fn main() {
     for key in ENVIRONMENT {
         println!("cargo::rerun-if-env-changed={key}");
@@ -143,7 +175,6 @@ fn main() {
     fs::create_dir_all(&generated).expect("OUT_DIR/abi");
     fs::write(generated.join("abi_generated.h"), checks.c).expect("abi_generated.h");
     fs::write(generated.join("abi_packed.h"), checks.packed).expect("abi_packed.h");
-    fs::write(out.join("abi_layout.rs"), checks.rust).expect("abi_layout.rs");
 
     let cmake = env::var_os("CMAKE").unwrap_or_else(|| "cmake".into());
     // Rust debug тоже использует обычный CRT. C всегда собирается Release,
@@ -170,6 +201,8 @@ fn main() {
         for part in ["CMakeLists.txt", "cmake", "include", "src", "../syscalls"] {
             watch(&source.join(part));
         }
+        // До CMake: чужое ядро незачем собирать целую минуту.
+        require_version(&source.join("include"));
         let build = out.join("c-core");
         run(Command::new(&cmake)
             .arg("--fresh")
@@ -209,41 +242,19 @@ fn main() {
         watch(&prefix.join("lib/xipc.lib"));
         prefix
     };
-    let header = prefix.join("include/xipc/types.h");
+    // И после установки: сверка пойдёт с этими заголовками.
+    let version = require_version(&prefix.join("include"));
+    let layout = format!(
+        "{}\n/// Версия ядра `MAJOR.MINOR.PATCH`, с которым собран крейт.\n\
+         pub const CORE_VERSION: &str = \"{version}\";\n",
+        checks.rust
+    );
+    fs::write(out.join("abi_layout.rs"), layout).expect("abi_layout.rs");
     let archive = prefix.join("lib/xipc.lib");
     assert!(
         archive.is_file(),
         "нет Release xipc.lib: {}",
         archive.display()
-    );
-    let text = fs::read_to_string(&header).expect("нет заголовков xipc SDK");
-    assert!(
-        text.lines()
-            .any(|line| line.split_whitespace().collect::<Vec<_>>()
-                == ["#define", "XIPC_VERSION_MAJOR", "2"]),
-        "нужен xipc ABI 2"
-    );
-    let number = |name| {
-        text.lines().find_map(|line| {
-            let mut words = line.split_whitespace();
-            if words.next() == Some("#define") && words.next() == Some(name) {
-                words.next().and_then(|n| n.parse::<u32>().ok())
-            } else {
-                None
-            }
-        })
-    };
-    let (minor, patch) = (number("XIPC_VERSION_MINOR"), number("XIPC_VERSION_PATCH"));
-    // ABI у 2.2, 2.3.0 и 2.3.1 тот же, но обещания xshm (коды подключения, выбор
-    // слота Multi, конечная работа вызова при враждебном пире, одновременное
-    // открытие пространства имён) выполняет только 2.3.2.
-    let shown = |n: Option<u32>| n.map_or_else(|| "?".into(), |n| n.to_string());
-    assert!(
-        minor.zip(patch).is_some_and(|version| version >= (3, 2)),
-        "нужен xipc 2.3.2 или новее, а {} объявляет 2.{}.{}",
-        header.display(),
-        shown(minor),
-        shown(patch)
     );
     let probe = out.join("abi-check");
     run(Command::new(&cmake)

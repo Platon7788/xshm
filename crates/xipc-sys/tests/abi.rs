@@ -43,7 +43,7 @@ fn every_declaration_of_the_crate_is_checked() {
         assert_eq!(enums + callbacks, starts("pub type "));
         // Вид события сверяется с двумя перечислениями C, поле — по смещению
         // и по типу.
-        let events = 6;
+        let events = 7;
         let total =
             constants + events + enums + opaque + structs + 2 * fields + callbacks + functions;
         assert_eq!(checks.c.matches("_Static_assert(").count(), total);
@@ -66,7 +66,7 @@ fn a_lost_declaration_changes_the_pinned_counts() {
     assert!(source.contains(line));
     let checks = abi::generate(&source.replace(line, ""), 8).unwrap();
     let error = abi::check_counts(checks.counts).unwrap_err();
-    assert!(error.contains("functions: 58"), "{error}");
+    assert!(error.contains("functions: 69"), "{error}");
 }
 
 #[test]
@@ -101,6 +101,55 @@ fn constants_map_to_c_names() {
         "xipc_dispatch_event_kind code) { switch (code) {\ncase XIPC_DEV_CLIENT_CONNECT:\nreturn 1;",
     ] {
         assert!(checks.c.contains(part), "{part}\n{}", checks.c);
+    }
+}
+
+#[test]
+fn enums_of_the_third_abi_map_to_c_names() {
+    let checks = generate(
+        "pub type Trust = i32;\npub type WhenFull = i32;\npub type AdmitVerdict = i32;\n\
+         pub type ServerKind = i32;\n\
+         pub mod trust {\n    pub const ANY_USER: i32 = 1;\n}\n\
+         pub mod when_full {\n    pub const WAIT: i32 = 1;\n}\n\
+         pub mod verdict {\n    pub const ERROR: i32 = 0;\n    pub const ADMIT: i32 = 1;\n    \
+         pub const REJECT: i32 = 2;\n}\n\
+         pub mod server_kind {\n    pub const DISPATCH: i32 = 3;\n}\n\
+         pub type AdmitFn = unsafe extern \"C\" fn(*mut c_void) -> AdmitVerdict;\n\
+         unsafe extern \"C\" {\n    pub fn f(a: Trust, b: *mut i32) -> i32;\n}",
+    );
+    for part in [
+        "(XIPC_TRUST_ANY_USER) == 1ll",
+        "(XIPC_WHEN_FULL_WAIT) == 1ll",
+        "(XIPC_ADMIT_ERROR) == 0ll",
+        "(XIPC_ADMIT) == 1ll",
+        "(XIPC_REJECT) == 2ll",
+        "(XIPC_SERVER_DISPATCH) == 3ll",
+        "sizeof(xipc_server_trust) == 4",
+        "xipc_admit_verdict code) { switch (code) {\ncase XIPC_ADMIT_ERROR:\ncase XIPC_ADMIT:\ncase XIPC_REJECT:\nreturn 1;",
+        "_Generic((xipc_admit_fn)0, xipc_admit_verdict(__cdecl*)(void*): 1",
+        "ABI_IS(f, int32_t(__cdecl*)(xipc_server_trust, int32_t*))",
+    ] {
+        assert!(checks.c.contains(part), "{part}\n{}", checks.c);
+    }
+}
+
+/// `uint64_t` выравнивает структуру на 8 и там, где указатель занимает 4 байта.
+#[test]
+fn sixty_four_bit_fields_keep_their_alignment_on_x86() {
+    let text = "#[repr(C)]\npub struct Event {\n    pub reg: *const c_void,\n    pub session: u64,\n    \
+                pub tail: u32,\n}";
+    for pointer in [4, 8] {
+        let checks = abi::generate(&format!("{text}\n{INCLUDE}"), pointer).unwrap();
+        for part in [
+            "sizeof(xipc_event) == 24 && _Alignof(xipc_event) == 8",
+            "offsetof(xipc_event, session) == 8",
+            "->session, uint64_t*)",
+        ] {
+            assert!(checks.c.contains(part), "{part}\n{}", checks.c);
+        }
+        assert!(checks.rust.contains("offset_of!(Event, session) == 8"));
+        let packed = format!("sizeof(xipc_event) == {}", pointer + 12);
+        assert!(checks.packed.contains(&packed), "{}", checks.packed);
     }
 }
 
@@ -228,11 +277,14 @@ fn safe_functions_are_checked_like_the_others() {
 #[test]
 fn opaque_types_promise_no_auto_traits() {
     let checks = generate(
-        "#[repr(C)]\npub struct Conn {\n    _private: [u8; 0],\n    \
+        "#[repr(C)]\npub struct Dispatch {\n    _private: [u8; 0],\n    \
          _marker: PhantomData<(*mut u8, PhantomPinned)>,\n}",
     );
     for name in ["Send", "Sync", "Unpin"] {
-        let part = format!("no_auto_trait!(Conn: {name});");
+        let part = format!("no_auto_trait!(Dispatch: {name});");
         assert!(checks.rust.contains(&part), "{part}\n{}", checks.rust);
     }
+    // Размер неполного типа C не спросить, только указателя на него.
+    assert!(checks.c.contains("sizeof(xipc_dispatch_server*) == 8"));
+    assert!(!checks.c.contains("sizeof(xipc_dispatch_server)"));
 }

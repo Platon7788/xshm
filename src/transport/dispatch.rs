@@ -1,17 +1,21 @@
-//! Выделенные каналы через C-лобби; Rust управляет только владением и callbacks.
+//! Сервер Dispatch: клиенты регистрируются, приложение решает о допуске.
 use super::error::check;
-use super::{DisconnectReason, DispatchOptions, Error, PrivateNamespace, Result, Wait};
+use super::options::protocol_milliseconds;
+use super::worker::{Hidden, discard_panic};
+use super::{DisconnectReason, DispatchOptions, Error, Result, ServerInstance, Wait};
 use std::collections::BTreeMap;
 use std::ffi::{CString, c_void};
+use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use xipc_sys::{event, reason, status};
+use xipc_sys::{event, reason, status, verdict};
 
-/// Данные регистрации: PID заявлен пиром, а не является аутентификацией.
+/// Данные регистрации. Их заявил клиент: по PID нельзя решать, кого пускать, это
+/// дело [`Security`](crate::Security).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Registration {
     /// PID из сообщения регистрации.
@@ -37,13 +41,14 @@ impl Registration {
     }
 }
 
-/// Диагностика успешной клиентской регистрации.
-#[derive(Debug, Clone)]
+/// Сведения об успешной регистрации клиента.
+#[derive(Debug, Clone, Copy)]
 pub struct DispatchConnectionInfo {
-    /// Прикладной идентификатор, назначенный сервером.
+    /// Номер, под которым клиента знает сервер. Только для показа: прочитан из
+    /// общей памяти без проверки и может быть нулём.
     pub client_id: u32,
-    /// Имя выделенного канала; после его завершения требуется новая регистрация.
-    pub channel_name: String,
+    /// Запуск сервера, принявший это подключение.
+    pub server: ServerInstance,
 }
 
 #[derive(Debug)]
@@ -58,6 +63,8 @@ unsafe impl Sync for WakeState {}
 pub struct DispatchWake(Arc<WakeState>);
 impl DispatchWake {
     /// Прервать текущее или следующее ожидание; сигналы могут объединяться.
+    /// Отказ системы приходит как `KernelCall { status: 0 }`: NTSTATUS этого вызова
+    /// ядро не сообщает.
     pub fn wake(&self) -> Result<()> {
         let guard = self
             .0
@@ -66,18 +73,23 @@ impl DispatchWake {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let ptr = guard.ok_or(Error::Disconnected(DisconnectReason::Local))?;
         // SAFETY: guard запрещает free до возврата, wake — разрешённая C операция.
-        check(unsafe { xipc_sys::xipc_dispatch_wake(ptr.as_ptr()) })
+        let code = unsafe { xipc_sys::xipc_dispatch_wake(ptr.as_ptr()) };
+        // NTSTATUS этого вызова C не хранит, а спрашивать сервер может только
+        // поток-владелец.
+        check(code, || 0)
     }
 }
 
-/// Конкретная сессия конкретного сервера, включая защиту от повторного client_id.
+/// Конкретная сессия конкретного сервера. Номер клиента через 2^32 подключений
+/// может повториться, а peer — нет.
 #[derive(Debug, Clone)]
 pub struct DispatchPeer {
     /// Адрес отличает сервер от других. Не WakeState: из-за Mutex внутри clippy
     /// предостерегал бы от peer как ключа HashMap.
     owner: Arc<()>,
     id: u32,
-    generation: u64,
+    slot: u32,
+    session: u64,
 }
 impl DispatchPeer {
     /// Идентификатор C для диагностики и сопоставления клиентской регистрации.
@@ -89,7 +101,8 @@ impl PartialEq for DispatchPeer {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.owner, &other.owner)
             && self.id == other.id
-            && self.generation == other.generation
+            && self.slot == other.slot
+            && self.session == other.session
     }
 }
 impl Eq for DispatchPeer {}
@@ -98,17 +111,20 @@ impl Hash for DispatchPeer {
         // Те же поля, что в eq.
         Arc::as_ptr(&self.owner).hash(state);
         self.id.hash(state);
-        self.generation.hash(state);
+        self.slot.hash(state);
+        self.session.hash(state);
     }
 }
 
 /// Событие с принадлежащей Rust регистрацией и данными в буфере вызывающего.
-#[derive(Debug)]
+///
+/// `Debug` показывает длину сообщения, но не содержимое: события пишут в журнал.
 #[non_exhaustive]
 pub enum DispatchEvent<'buffer> {
     /// Истёк срок без события.
     Timeout,
-    /// Выделенный канал подключён; до этого сообщения не доставляются.
+    /// Клиент подключён. Ресурсы заводят здесь, а не при допуске: допущенный
+    /// клиент мог уйти, не дождавшись ответа, и тогда событий о нём нет.
     Connected {
         peer: DispatchPeer,
         registration: Arc<Registration>,
@@ -119,6 +135,13 @@ pub enum DispatchEvent<'buffer> {
         data: &'buffer [u8],
         registration: Arc<Registration>,
     },
+    /// Сообщение длиной `payload_len`, названной в
+    /// [`request_writable`](DispatchServer::request_writable), помещается, если
+    /// сессия ещё жива. Приходит один раз на запрос.
+    Writable {
+        peer: DispatchPeer,
+        payload_len: usize,
+    },
     /// Последние кадры доставлены, сессия завершена.
     Disconnected {
         peer: DispatchPeer,
@@ -128,78 +151,210 @@ pub enum DispatchEvent<'buffer> {
     },
     /// Получен межпоточный сигнал.
     Wake,
-    /// Сбой, после которого сервер продолжает работу; отвечать на него не нужно.
+    /// Отказ, после которого сервер работает дальше.
     ///
-    /// `client_id: None` — лобби или порт: клиент не прислал запрос вовремя
-    /// (Timeout), умер, прислал неверный запрос, не получил места
-    /// (NoFreeSlot) либо отказал вызов ядра. Следующие клиенты обслуживаются.
+    /// - `client_id: None` с регистрацией, [`Error::Rejected`]: обработчик допуска
+    ///   не смог решить об этом клиенте, и клиенту отказано.
+    /// - `client_id: None` без регистрации: нет места для следующего клиента,
+    ///   потому что не хватило памяти ([`Error::Allocation`],
+    ///   [`Error::KernelCall`]), либо отказало ожидание сервера. Сессии работают,
+    ///   сервер повторяет попытку сам; приходит один раз на смену кода, а о том,
+    ///   что всё снова работает, события нет.
+    /// - `client_id: Some`: отказало ожидание этого клиента, его сессия
+    ///   продолжается.
     ///
-    /// `Some` с HandshakeFailed: к выданному каналу пришёл не тот процесс.
-    /// Канал закрыт; этот client_id не был в Connected и не будет в
-    /// Disconnected. `Some` с другой ошибкой: ожидание канала не взведено, ядро
-    /// повторит через 100 мс, сессия продолжается.
+    /// О клиенте, который не зарегистрировался вовремя или верно, не застал места
+    /// либо получил отказ допуска, события нет.
     Fault {
         client_id: Option<u32>,
         error: Error,
+        registration: Option<Arc<Registration>>,
     },
-    /// Неустранимая ошибка цикла [`DispatchWorker`](super::DispatchWorker):
-    /// последнее событие обработчика, приходит ровно один раз. Очередь и
-    /// C-сервер уже закрыты, клиенты отключены без отдельных Disconnected.
-    /// Ту же ошибку вернёт stop. `next_event` это событие не выдаёт, он
-    /// возвращает ошибку сам.
-    Failed { error: Arc<Error> },
+}
+
+impl fmt::Debug for DispatchEvent<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout => f.write_str("Timeout"),
+            Self::Connected { peer, registration } => f
+                .debug_struct("Connected")
+                .field("peer", peer)
+                .field("registration", registration)
+                .finish(),
+            Self::Message {
+                peer,
+                data,
+                registration,
+            } => f
+                .debug_struct("Message")
+                .field("peer", peer)
+                .field("data", &Hidden(data))
+                .field("registration", registration)
+                .finish(),
+            Self::Writable { peer, payload_len } => f
+                .debug_struct("Writable")
+                .field("peer", peer)
+                .field("payload_len", payload_len)
+                .finish(),
+            Self::Disconnected {
+                peer,
+                reason,
+                error,
+                registration,
+            } => f
+                .debug_struct("Disconnected")
+                .field("peer", peer)
+                .field("reason", reason)
+                .field("error", error)
+                .field("registration", registration)
+                .finish(),
+            Self::Wake => f.write_str("Wake"),
+            Self::Fault {
+                client_id,
+                error,
+                registration,
+            } => f
+                .debug_struct("Fault")
+                .field("client_id", client_id)
+                .field("error", error)
+                .field("registration", registration)
+                .finish(),
+        }
+    }
 }
 
 type Admit = dyn FnMut(&Registration) -> bool;
-#[derive(Debug, Clone, Copy)]
-enum CallbackFailure {
-    Panic,
-    Core,
-}
-impl CallbackFailure {
-    const fn error(self) -> Error {
-        match self {
-            Self::Panic => Error::AdmissionPanicked,
-            Self::Core => Error::InvalidCoreResult,
-        }
-    }
-}
-struct Admission {
-    callback: Box<Admit>,
-    server: NonNull<xipc_sys::Dispatch>,
-    failure: Option<CallbackFailure>,
-}
-unsafe extern "C" fn admit(ctx: *mut c_void, reg: *const xipc_sys::Registration) -> bool {
-    // SAFETY: C хранит указатель на неподвижную аллокацию Admission и вызывает
-    // его только синхронно внутри next владельца; Rust её тогда не читает.
-    let admission = unsafe { &mut *ctx.cast::<Admission>() };
-    if admission.failure.is_some() {
-        return false;
-    }
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<bool> {
-        // SAFETY: C передаёт непустой указатель на декодированную регистрацию,
-        // живую весь callback; копирование не сохраняет заимствование C-памяти.
+/// Решение о допуске для C. Паника отклоняет одного клиента и не идёт дальше:
+/// обработчик остаётся на месте и решает о следующем.
+unsafe extern "C" fn decide(
+    ctx: *mut c_void,
+    reg: *const xipc_sys::Registration,
+) -> xipc_sys::AdmitVerdict {
+    let answer = catch_unwind(AssertUnwindSafe(|| -> Result<bool> {
+        // SAFETY: ctx — неподвижный Box<Admit> сервера. C зовёт decide только
+        // внутри next владельца, а Rust в это время к нему не обращается.
+        let admit = unsafe { &mut *ctx.cast::<Box<Admit>>() };
+        // SAFETY: C передаёт непустой указатель на свою копию регистрации, живую
+        // весь вызов.
         let registration = Registration::copy_from(unsafe { &*reg })?;
-        Ok((admission.callback)(&registration))
+        Ok(admit(&registration))
     }));
-    match result {
-        Ok(Ok(accepted)) => return accepted,
-        Ok(Err(_)) => admission.failure = Some(CallbackFailure::Core),
+    match answer {
+        Ok(Ok(true)) => verdict::ADMIT,
+        Ok(Ok(false)) => verdict::REJECT,
+        Ok(Err(_)) => verdict::ERROR,
         Err(payload) => {
-            // Произвольный panic payload может паниковать в Drop: не допускаем
-            // второго unwind на C-границе. Сервер после ошибки прекращает callbacks.
-            std::mem::forget(payload);
-            admission.failure = Some(CallbackFailure::Panic);
+            discard_panic(payload);
+            verdict::ERROR
         }
     }
-    // SAFETY: server живёт весь next. Контракт C разрешает из admit только
-    // wake: это публикация события, без повторного входа в цикл/изменения сессии.
-    // Поэтому Infinite next тоже вернётся и отдаст Rust сохранённую ошибку.
-    unsafe { xipc_sys::xipc_dispatch_wake(admission.server.as_ptr()) };
-    false
+}
+
+/// Подключённые клиенты. C узнаёт клиента по номеру, который может повториться,
+/// поэтому сессию сверяет Rust. Регистрация копируется один раз на сессию.
+#[derive(Debug, Default)]
+struct Sessions {
+    owner: Arc<()>,
+    active: BTreeMap<u32, ActiveSession>,
+}
+#[derive(Debug)]
+struct ActiveSession {
+    slot: u32,
+    session: u64,
+    registration: Arc<Registration>,
+}
+impl Sessions {
+    /// Номер клиента для C, если это та самая сессия этого сервера.
+    fn find(&self, peer: &DispatchPeer) -> Result<u32> {
+        let found = Arc::ptr_eq(&self.owner, &peer.owner)
+            && self
+                .active
+                .get(&peer.id)
+                .is_some_and(|active| (active.slot, active.session) == (peer.slot, peer.session));
+        if found {
+            Ok(peer.id)
+        } else {
+            Err(Error::Disconnected(DisconnectReason::Unknown))
+        }
+    }
+    /// Перевести событие C. `reg` — регистрация из него, `buffer` — тот, куда C
+    /// скопировал сообщение.
+    fn translate<'buffer>(
+        &mut self,
+        raw: &xipc_sys::DispatchEvent,
+        reg: Option<&xipc_sys::Registration>,
+        buffer: &'buffer [u8],
+    ) -> Result<DispatchEvent<'buffer>> {
+        let error = || check(raw.error, || raw.ntstatus).err();
+        match raw.kind {
+            event::TIMEOUT => return Ok(DispatchEvent::Timeout),
+            event::WAKE => return Ok(DispatchEvent::Wake),
+            event::ERROR => {
+                let registration = match self.active.get(&raw.client_id) {
+                    Some(active) => Some(active.registration.clone()),
+                    None => reg.map(Registration::copy_from).transpose()?.map(Arc::new),
+                };
+                return Ok(DispatchEvent::Fault {
+                    client_id: (raw.client_id != 0).then_some(raw.client_id),
+                    error: error().ok_or(Error::InvalidCoreResult)?,
+                    registration,
+                });
+            }
+            event::CONNECT => {
+                let reg = reg.ok_or(Error::InvalidCoreResult)?;
+                let active = ActiveSession {
+                    slot: raw.slot,
+                    session: raw.session,
+                    registration: Arc::new(Registration::copy_from(reg)?),
+                };
+                if self.active.insert(raw.client_id, active).is_some() {
+                    return Err(Error::InvalidCoreResult);
+                }
+            }
+            _ => {}
+        }
+        let peer = DispatchPeer {
+            owner: self.owner.clone(),
+            id: raw.client_id,
+            slot: raw.slot,
+            session: raw.session,
+        };
+        let active = self
+            .active
+            .get(&raw.client_id)
+            .filter(|active| (active.slot, active.session) == (raw.slot, raw.session))
+            .ok_or(Error::InvalidCoreResult)?;
+        let registration = active.registration.clone();
+        match raw.kind {
+            event::CONNECT => Ok(DispatchEvent::Connected { peer, registration }),
+            event::MESSAGE => Ok(DispatchEvent::Message {
+                peer,
+                registration,
+                data: buffer
+                    .get(..raw.len as usize)
+                    .ok_or(Error::InvalidCoreResult)?,
+            }),
+            event::WRITABLE => Ok(DispatchEvent::Writable {
+                peer,
+                payload_len: raw.len as usize,
+            }),
+            event::DISCONNECT => {
+                self.active.remove(&raw.client_id);
+                Ok(DispatchEvent::Disconnected {
+                    peer,
+                    registration,
+                    reason: raw.reason.into(),
+                    error: error(),
+                })
+            }
+            _ => Err(Error::InvalidCoreResult),
+        }
+    }
 }
 
 /// Однопоточный C-диспетчер. Для фоновой работы создавайте его в потоке-владельце.
+/// Между вызовами [`next_event`](Self::next_event) никто не подключается, и об
+/// уходе клиента сервер не узнаёт.
 ///
 /// ```compile_fail
 /// fn requires_send<T: Send>() {}
@@ -209,29 +364,30 @@ unsafe extern "C" fn admit(ctx: *mut c_void, reg: *const xipc_sys::Registration)
 pub struct DispatchServer {
     ptr: NonNull<xipc_sys::Dispatch>,
     wake: Arc<WakeState>,
-    identity: Arc<()>,
-    active: BTreeMap<u32, ActiveSession>,
-    generation: u64,
+    sessions: Sessions,
     // Сырой владелец, а не Box: тот же указатель хранит C, и доступ через Box
     // между вызовами next нарушал бы его исключительность. Освобождает Drop.
-    admission: Option<NonNull<Admission>>,
-    _namespace: Option<PrivateNamespace>,
+    admission: Option<NonNull<Box<Admit>>>,
     _owner_thread: PhantomData<Rc<()>>,
-}
-#[derive(Debug)]
-struct ActiveSession {
-    generation: u64,
-    registration: Arc<Registration>,
 }
 impl DispatchServer {
     /// Создать сервер, допускающий всех клиентов в пределах max_clients.
+    ///
+    /// Сколько это может длиться и чем заканчивается, если имя занято, — то же,
+    /// что у [`Server::bind`](crate::Server::bind).
     pub fn bind(lobby: &str, options: DispatchOptions) -> Result<Self> {
         Self::bind_inner(lobby, options, None)
     }
-    /// Admission вызывается потоком-владельцем до создания канала. При panic=unwind
-    /// паника становится AdmissionPanicked: этот и каждый следующий `next_event`
-    /// возвращают её, обработчик больше не вызывается, сервер остаётся закрыть.
-    /// При panic=abort процесс завершается по политике сборки, перехват невозможен.
+    /// О каждом зарегистрировавшемся клиенте спрашивают `callback`: true — впустить,
+    /// false — клиент получит [`Error::Rejected`].
+    ///
+    /// Вызывает его `next_event` в своём потоке, и пока он решает, ждут все
+    /// клиенты. Из него можно вызвать [`DispatchWake::wake`]. Допуск не обещает
+    /// `Connected`: клиент мог уже уйти.
+    ///
+    /// Паника отклоняет одного клиента: он получает Rejected, сервер —
+    /// [`DispatchEvent::Fault`] с его регистрацией, и о следующем спросят снова.
+    /// При panic=abort завершается весь процесс.
     pub fn bind_with_admission<F>(
         lobby: &str,
         options: DispatchOptions,
@@ -247,73 +403,47 @@ impl DispatchServer {
         options: DispatchOptions,
         callback: Option<Box<Admit>>,
     ) -> Result<Self> {
-        let count = options.max_clients;
-        if !(1..=xipc_sys::DISPATCH_MAX_SLOTS).contains(&count) {
-            return Err(Error::InvalidConfig);
-        }
         let lobby = CString::new(lobby)?;
         let channel = options.channel.raw()?;
         let mut raw = xipc_sys::DispatchOptions {
-            max_clients: count,
-            lobby_timeout_ms: Wait::For(options.lobby_timeout).milliseconds()?,
-            channel_connect_timeout_ms: Wait::For(options.channel_connect_timeout)
-                .milliseconds()?,
-            lobby_layout: options.lobby_layout,
+            max_clients: options.max_clients,
+            registration_timeout_ms: protocol_milliseconds(options.registration_timeout)?,
             channel_layout: channel.layout,
             security: channel.security,
             ns: channel.ns,
-            admit: None,
-            admit_ctx: std::ptr::null_mut(),
+            decide: None,
+            decide_ctx: std::ptr::null_mut(),
         };
-        let mut slots = std::ptr::null_mut();
-        // SAFETY: count проверен, выходной указатель доступен для записи.
-        let ptr =
-            NonNull::new(unsafe { xipc_sys::xipc_dispatch_server_alloc(count, &raw mut slots) })
-                .ok_or(Error::Allocation)?;
+        let ptr = NonNull::new(xipc_sys::xipc_dispatch_server_alloc()).ok_or(Error::Allocation)?;
         let server = Self {
             ptr,
             wake: Arc::new(WakeState(Mutex::new(Some(ptr)))),
-            identity: Arc::new(()),
-            active: BTreeMap::new(),
-            generation: 0,
-            admission: callback.map(|callback| {
-                NonNull::from(Box::leak(Box::new(Admission {
-                    callback,
-                    server: ptr,
-                    failure: None,
-                })))
-            }),
-            _namespace: options.channel.namespace,
+            sessions: Sessions::default(),
+            admission: callback.map(|callback| NonNull::from(Box::leak(Box::new(callback)))),
             _owner_thread: PhantomData,
         };
         if let Some(admission) = server.admission {
-            raw.admit = Some(admit);
-            raw.admit_ctx = admission.as_ptr().cast();
+            raw.decide = Some(decide);
+            raw.decide_ctx = admission.as_ptr().cast();
         }
-        // SAFETY: единая неподвижная аллокация server+slots; namespace и
-        // admission удерживаются server до завершения C free. Start не вызывает admit.
-        check(unsafe {
-            xipc_sys::xipc_dispatch_server_start(
-                ptr.as_ptr(),
-                slots,
-                count,
-                lobby.as_ptr(),
-                &raw const raw,
-            )
-        })?;
+        // SAFETY: незапущенный сервер, которым владеет только этот вызов; строка
+        // и параметры с пространством и дескриптором живы до возврата, C их не
+        // сохраняет. Обработчик живёт до C free, start его не вызывает.
+        let code = unsafe {
+            xipc_sys::xipc_dispatch_server_start(ptr.as_ptr(), lobby.as_ptr(), &raw const raw)
+        };
+        server.status(code)?;
         Ok(server)
+    }
+    fn status(&self, code: i32) -> Result<()> {
+        check(code, || {
+            // SAFETY: живой сервер в потоке-владельце.
+            unsafe { xipc_sys::xipc_dispatch_last_ntstatus(self.ptr.as_ptr()) }
+        })
     }
     /// Получить межпоточный сигнал пробуждения.
     pub fn wake_handle(&self) -> DispatchWake {
         DispatchWake(self.wake.clone())
-    }
-    fn callback_result(&self) -> Result<()> {
-        // SAFETY: аллокацию освобождает только Drop; C обращается к ней лишь
-        // внутри next, который с этим чтением не пересекается (один поток).
-        match self.admission.and_then(|a| unsafe { a.as_ref() }.failure) {
-            Some(failure) => Err(failure.error()),
-            None => Ok(()),
-        }
     }
     /// Буфер должен вмещать channel.layout.c2s.max_message_size. Регистрация
     /// копируется до следующего C next; event не заимствует память C-сервера.
@@ -322,18 +452,20 @@ impl DispatchServer {
         buffer: &'buffer mut [u8],
         wait: Wait,
     ) -> Result<DispatchEvent<'buffer>> {
-        self.callback_result()?;
         let cap = u32::try_from(buffer.len()).map_err(|_| Error::LengthTooLarge)?;
         let ms = wait.milliseconds()?;
         let mut raw = xipc_sys::DispatchEvent {
             kind: event::TIMEOUT,
             client_id: 0,
+            slot: xipc_sys::MULTI_NO_SLOT,
             len: 0,
             reason: reason::NONE,
             error: status::OK,
+            ntstatus: 0,
             reg: std::ptr::null(),
+            session: 0,
         };
-        // SAFETY: уникальный owner-thread, неподвижный callback/namespace;
+        // SAFETY: уникальный owner-thread, неподвижный обработчик;
         // buffer содержит cap доступных для записи байт и не сохраняется C.
         let code = unsafe {
             xipc_sys::xipc_dispatch_server_next(
@@ -344,106 +476,76 @@ impl DispatchServer {
                 &raw mut raw,
             )
         };
-        self.callback_result()?;
-        check(code)?;
-        match raw.kind {
-            event::TIMEOUT => Ok(DispatchEvent::Timeout),
-            event::WAKE => Ok(DispatchEvent::Wake),
-            event::ERROR => Ok(DispatchEvent::Fault {
-                client_id: (raw.client_id != 0).then_some(raw.client_id),
-                error: check(raw.error).err().ok_or(Error::InvalidCoreResult)?,
-            }),
-            event::CONNECT | event::MESSAGE | event::DISCONNECT => {
-                if raw.client_id == 0 || raw.reg.is_null() {
-                    return Err(Error::InvalidCoreResult);
-                }
-                if raw.kind == event::CONNECT {
-                    if self.active.contains_key(&raw.client_id) {
-                        return Err(Error::InvalidCoreResult);
-                    }
-                    self.generation = self
-                        .generation
-                        .checked_add(1)
-                        .ok_or(Error::InvalidCoreResult)?;
-                    // SAFETY: C гарантирует reg до следующего next/stop;
-                    // копируем один раз на сессию, не выделяем String на каждый кадр.
-                    let registration = Arc::new(Registration::copy_from(unsafe { &*raw.reg })?);
-                    self.active.insert(
-                        raw.client_id,
-                        ActiveSession {
-                            generation: self.generation,
-                            registration,
-                        },
-                    );
-                }
-                let active = self
-                    .active
-                    .get(&raw.client_id)
-                    .ok_or(Error::InvalidCoreResult)?;
-                let registration = active.registration.clone();
-                let peer = DispatchPeer {
-                    owner: self.identity.clone(),
-                    id: raw.client_id,
-                    generation: active.generation,
-                };
-                match raw.kind {
-                    event::CONNECT => Ok(DispatchEvent::Connected { peer, registration }),
-                    event::MESSAGE => Ok(DispatchEvent::Message {
-                        peer,
-                        registration,
-                        data: buffer
-                            .get(..raw.len as usize)
-                            .ok_or(Error::InvalidCoreResult)?,
-                    }),
-                    _ => {
-                        self.active.remove(&raw.client_id);
-                        Ok(DispatchEvent::Disconnected {
-                            peer,
-                            registration,
-                            reason: raw.reason.into(),
-                            error: check(raw.error).err(),
-                        })
-                    }
-                }
-            }
-            _ => Err(Error::InvalidCoreResult),
-        }
+        self.status(code)?;
+        // SAFETY: указатель пуст либо действителен до следующего next, stop или
+        // free; translate копирует данные до возврата.
+        let reg = unsafe { raw.reg.as_ref() };
+        self.sessions.translate(&raw, reg, buffer)
     }
-    fn validate_peer(&self, peer: &DispatchPeer) -> Result<u32> {
-        if Arc::ptr_eq(&self.identity, &peer.owner)
-            && self
-                .active
-                .get(&peer.id)
-                .is_some_and(|active| active.generation == peer.generation)
-        {
-            Ok(peer.id)
-        } else {
-            Err(Error::Disconnected(DisconnectReason::Unknown))
-        }
-    }
-    /// Отправить конкретной сессии без вытеснения предыдущих сообщений.
+    /// Отправить конкретной сессии без вытеснения предыдущих сообщений. О месте
+    /// после Full сообщит [`request_writable`](Self::request_writable).
+    ///
+    /// Клиент ушёл, но его сообщения ещё придут из `next_event` —
+    /// [`Error::SendClosed`]. Их больше нет, сессия закончилась или peer чужой —
+    /// [`Error::Disconnected`]. Смерть процесса клиента замечает только
+    /// `next_event`, отправка до него успешна.
     pub fn try_send(&mut self, peer: &DispatchPeer, data: &[u8]) -> Result<()> {
-        let id = self.validate_peer(peer)?;
+        let id = self.sessions.find(peer)?;
         let len = u32::try_from(data.len()).map_err(|_| Error::LengthTooLarge)?;
-        // SAFETY: уникальный owner-thread, проверенная сессия и живой срез.
-        check(unsafe {
+        // SAFETY: уникальный owner-thread, срез живёт весь вызов.
+        let code = unsafe {
             xipc_sys::xipc_dispatch_try_send(self.ptr.as_ptr(), id, data.as_ptr().cast(), len)
-        })
+        };
+        self.status(code)
     }
-    /// Явно разрешить вытеснение старых сообщений; C не возвращает счётчик.
-    pub fn send_overwriting(&mut self, peer: &DispatchPeer, data: &[u8]) -> Result<()> {
-        let id = self.validate_peer(peer)?;
+    /// Отправить, вытеснив при нехватке места старые сообщения; возвращает их
+    /// число. Ошибки те же, что у [`try_send`](Self::try_send), кроме Full.
+    pub fn send_overwriting(&mut self, peer: &DispatchPeer, data: &[u8]) -> Result<u32> {
+        let id = self.sessions.find(peer)?;
         let len = u32::try_from(data.len()).map_err(|_| Error::LengthTooLarge)?;
-        // SAFETY: те же гарантии сессии и времени жизни, что у try_send.
-        check(unsafe {
-            xipc_sys::xipc_dispatch_send(self.ptr.as_ptr(), id, data.as_ptr().cast(), len)
-        })
+        let mut overwritten = 0;
+        // SAFETY: те же гарантии сессии и времени жизни, что у try_send; счётчик
+        // доступен для записи.
+        let code = unsafe {
+            xipc_sys::xipc_dispatch_send(
+                self.ptr.as_ptr(),
+                id,
+                data.as_ptr().cast(),
+                len,
+                &raw mut overwritten,
+            )
+        };
+        self.status(code)?;
+        Ok(overwritten)
     }
-    /// Закрыть канал; Disconnected поступит через next_event.
+    /// Попросить одно событие [`DispatchEvent::Writable`], когда поместится
+    /// сообщение длиной `payload_len`, хотя бы и сейчас.
+    ///
+    /// Новый запрос заменяет прежний, конец сессии снимает оба. Длина, которая не
+    /// поместится никогда, — [`Error::MessageTooSmall`] или
+    /// [`Error::MessageTooLarge`]; после ошибки запроса нет.
+    pub fn request_writable(&mut self, peer: &DispatchPeer, payload_len: usize) -> Result<()> {
+        let id = self.sessions.find(peer)?;
+        let len = u32::try_from(payload_len).map_err(|_| Error::LengthTooLarge)?;
+        // SAFETY: уникальный сервер в потоке-владельце.
+        let code = unsafe { xipc_sys::xipc_dispatch_request_writable(self.ptr.as_ptr(), id, len) };
+        self.status(code)
+    }
+    /// Сессия этого сервера, о конце которой он ещё не сообщил: событие
+    /// Disconnected впереди.
+    pub(super) fn knows(&self, peer: &DispatchPeer) -> bool {
+        self.sessions.find(peer).is_ok()
+    }
+    /// Отключить клиента. Его непрочитанные сообщения теряются, отправленные ему
+    /// он ещё прочтёт.
+    ///
+    /// `Disconnected` поступит через `next_event` с причиной `Local`, а если клиент
+    /// ушёл или умер раньше — с настоящей.
     pub fn disconnect(&mut self, peer: &DispatchPeer) -> Result<()> {
-        let id = self.validate_peer(peer)?;
-        // SAFETY: уникальный owner-thread и проверенный идентификатор сессии.
-        check(unsafe { xipc_sys::xipc_dispatch_disconnect_client(self.ptr.as_ptr(), id) })
+        let id = self.sessions.find(peer)?;
+        // SAFETY: уникальный сервер в потоке-владельце.
+        let code = unsafe { xipc_sys::xipc_dispatch_disconnect_client(self.ptr.as_ptr(), id) };
+        self.status(code)
     }
 }
 impl Drop for DispatchServer {
@@ -454,7 +556,7 @@ impl Drop for DispatchServer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = None;
-        // SAFETY: владелец закрывает C до namespace/callback. Mutex исключает
+        // SAFETY: владелец закрывает C до обработчика допуска. Mutex исключает
         // незавершённые wake; &mut self исключает пересечение с next и callback.
         unsafe { xipc_sys::xipc_dispatch_server_free(self.ptr.as_ptr()) };
         drop(guard);
@@ -490,5 +592,91 @@ mod tests {
             Registration::copy_from(&raw),
             Err(Error::InvalidCoreResult)
         ));
+    }
+
+    /// Регистрация и событие, какими их отдаёт C.
+    const fn client(revision: u16) -> xipc_sys::Registration {
+        xipc_sys::Registration {
+            pid: 42,
+            revision,
+            name_len: 0,
+            name: [0; 65],
+        }
+    }
+    const fn raw(kind: i32, session: u64) -> xipc_sys::DispatchEvent {
+        xipc_sys::DispatchEvent {
+            kind,
+            client_id: 7,
+            slot: 3,
+            len: 0,
+            reason: reason::NONE,
+            error: status::OK,
+            ntstatus: 0,
+            reg: std::ptr::null(),
+            session,
+        }
+    }
+
+    /// Номер повторяется только через 2^32 подключений, поэтому события подставлены.
+    #[test]
+    fn a_returned_client_id_does_not_revive_the_old_peer() {
+        let mut sessions = Sessions::default();
+        let mut connect = |session| {
+            let event = sessions
+                .translate(&raw(event::CONNECT, session), Some(&client(1)), &[])
+                .unwrap();
+            let peer = match event {
+                DispatchEvent::Connected { peer, .. } => peer,
+                event => panic!("ожидался Connect: {event:?}"),
+            };
+            assert_eq!(sessions.find(&peer).unwrap(), 7);
+            sessions
+                .translate(&raw(event::DISCONNECT, session), None, &[])
+                .unwrap();
+            assert!(sessions.find(&peer).is_err());
+            peer
+        };
+        let old = connect(10);
+        let _gone = connect(11);
+        sessions
+            .translate(&raw(event::CONNECT, 12), Some(&client(1)), &[])
+            .unwrap();
+        assert!(matches!(
+            sessions.find(&old),
+            Err(Error::Disconnected(DisconnectReason::Unknown))
+        ));
+        // Событие прежней сессии не достаётся новой.
+        let late = sessions.translate(&raw(event::WRITABLE, 10), None, &[]);
+        assert!(matches!(late, Err(Error::InvalidCoreResult)), "{late:?}");
+    }
+
+    /// Отказ системы на настоящем сервере не вызвать, поэтому событие подставлено.
+    #[test]
+    fn a_fault_tells_whom_it_is_about_and_keeps_its_ntstatus() {
+        const NO_MEMORY_IN_SYSTEM: i32 = 0xC000_009A_u32.cast_signed();
+        let mut sessions = Sessions::default();
+        sessions
+            .translate(&raw(event::CONNECT, 10), Some(&client(5)), &[])
+            .unwrap();
+        for (client_id, expected) in [(7, Some(5)), (0, None)] {
+            let fault = xipc_sys::DispatchEvent {
+                client_id,
+                error: status::NT,
+                ntstatus: NO_MEMORY_IN_SYSTEM,
+                ..raw(event::ERROR, 0)
+            };
+            match sessions.translate(&fault, None, &[]).unwrap() {
+                DispatchEvent::Fault {
+                    client_id: about,
+                    error: Error::KernelCall { status },
+                    registration,
+                } => {
+                    assert_eq!(about, expected.map(|_| 7));
+                    assert_eq!(status, NO_MEMORY_IN_SYSTEM);
+                    assert_eq!(registration.map(|client| client.revision), expected);
+                }
+                event => panic!("ожидался Fault: {event:?}"),
+            }
+        }
     }
 }

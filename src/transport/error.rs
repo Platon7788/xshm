@@ -16,7 +16,7 @@ pub enum DisconnectReason {
     PeerDied,
     /// Сессию завершила локальная сторона.
     Local,
-    /// Повреждение протокола или ошибка ожидания.
+    /// В общей памяти оказалось то, чего честная сторона не пишет.
     Error,
 }
 impl From<i32> for DisconnectReason {
@@ -47,13 +47,6 @@ pub enum Error {
     /// Сохранённая ошибка рабочего потока; повторный stop возвращает тот же исход.
     #[error("ошибка рабочего потока: {0}")]
     WorkerFailed(std::sync::Arc<Error>),
-    /// Admission-обработчик запаниковал при panic=unwind. Клиенту, которого он
-    /// проверял, отказано, но сервер после этого неработоспособен: каждый
-    /// следующий `next_event` сразу возвращает эту ошибку, поэтому не
-    /// обслуживаются ни новые, ни уже подключённые клиенты. DispatchWorker
-    /// завершается. При panic=abort завершается весь процесс.
-    #[error("паника обработчика допуска клиентов")]
-    AdmissionPanicked,
     /// Неверный аргумент C API.
     #[error("неверный аргумент")]
     InvalidArgument,
@@ -63,49 +56,68 @@ pub enum Error {
     /// Имя превышает предел NT-объекта.
     #[error("имя слишком длинное")]
     NameTooLong,
-    /// Канал, лобби или сервер Multi ещё не существует. Все виды подключения
-    /// сообщают об отсутствии сервера этой ошибкой.
+    /// Сервера нет, либо он умер или остановился, не успев ответить. Все виды
+    /// подключения сообщают об этом одинаково; получает её одна попытка,
+    /// а вызов со сроком сервера ждёт.
     #[error("канал не найден")]
     NotFound,
     /// Имя уже занято другим сервером.
     #[error("имя уже занято")]
     NameCollision,
-    /// Доступ запрещён политикой безопасности.
+    /// Сервер не пускает этот процесс: доступ запрещён его политикой.
     #[error("доступ запрещён")]
     AccessDenied,
-    /// Создатель ещё не опубликовал канал.
-    #[error("канал ещё не опубликован")]
+    /// Вызов сейчас недопустим: сервер занят решением о допуске клиента.
+    #[error("вызов недопустим во время решения о допуске")]
     NotReady,
-    /// Несовместимая версия wire-протокола.
+    /// Под этим именем работает xipc 2.x или его объект ещё удерживают.
+    /// Возвращается сразу и при бесконечном сроке подключения. Клиент, который
+    /// начал ждать раньше, чем такой сервер появился, узнаёт о нём за 10 с.
     #[error("несовместимая версия канала")]
     VersionMismatch,
     /// Нарушен протокол или повреждена память канала.
     #[error("повреждён протокол канала")]
     Corrupted,
-    /// Заявка или сессия занята другим клиентом.
+    /// Единственное место сервера [`Server`](crate::Server) занято. У Multi и
+    /// Dispatch то же самое — [`Error::NoFreeSlot`].
     #[error("канал занят")]
     Busy,
-    /// Рукопожатие не завершилось успешно.
-    #[error("ошибка рукопожатия")]
-    HandshakeFailed,
     /// Сообщение меньше минимально допустимого.
     #[error("сообщение слишком мало")]
     MessageTooSmall,
     /// Сообщение превышает лимит направления.
     #[error("сообщение слишком велико")]
     MessageTooLarge,
-    /// Нет доступного слота.
+    /// У сервера Multi или Dispatch нет места ещё для одного клиента. Пока
+    /// серверу не хватает памяти на новое место, ответ может быть устаревшим.
     #[error("нет свободного слота")]
     NoFreeSlot,
-    /// Сервер отказал в регистрации.
+    /// Приложение сервера отказало клиенту или не смогло решить, пускать ли его.
     #[error("сервер отказал в регистрации")]
     Rejected,
-    /// Именованный объект имеет другой тип.
+    /// Имя занято сервером другого вида или посторонним объектом.
     #[error("несовпадение типа объекта")]
     ObjectTypeMismatch,
-    /// Не классифицированная ядром ошибка NT-вызова.
-    #[error("ошибка NT-вызова в C-ядре")]
-    KernelCall,
+    /// Сервер создан не тем, кому доверяет клиент: другим пользователем при
+    /// [`ServerTrust::SameUser`](crate::ServerTrust::SameUser) либо процессом
+    /// с меткой ниже Medium.
+    #[error("сервер создан тем, кому клиент не доверяет")]
+    Untrusted,
+    /// Объект этого имени или приватное пространство ещё держат с другой
+    /// политикой. Проходит, когда уйдут прежние держатели, поэтому приходит не
+    /// сразу, а примерно через секунду повторов.
+    #[error("объект создан с другой политикой безопасности")]
+    SecurityMismatch,
+    /// Отказал системный вызов, в том числе по нехватке памяти системы.
+    /// Отказ ожидания сессию не завершает.
+    #[error("ошибка системного вызова: NTSTATUS {status:#010x}")]
+    KernelCall {
+        /// NTSTATUS отказавшего вызова; 0 — ядро его не сообщило, так бывает у
+        /// пробуждения сервера ([`MultiWake::wake`](crate::MultiWake::wake),
+        /// [`DispatchWake::wake`](crate::DispatchWake::wake) и постановка команд
+        /// в очередь).
+        status: i32,
+    },
     /// Истёк срок ожидания.
     #[error("истёк срок ожидания")]
     Timeout,
@@ -119,8 +131,12 @@ pub enum Error {
     /// Для отправки без перезаписи нет места.
     #[error("очередь заполнена")]
     Full,
-    /// Сессия завершилась. От отправки приходит и тогда, когда последние
-    /// сообщения ушедшего пира ещё не прочитаны: они доступны для чтения.
+    /// Пир ушёл или умер, отправить больше ничего нельзя, но его последние
+    /// сообщения ещё не прочитаны. Не закрывайте соединение, пока `receive_into`
+    /// не вернёт [`Error::Disconnected`].
+    #[error("отправка закрыта, есть непрочитанные сообщения")]
+    SendClosed,
+    /// Сессия завершилась, и читать больше нечего.
     #[error("сессия завершилась: {0:?}")]
     Disconnected(DisconnectReason),
     /// Кадр сохранён; можно повторить чтение в больший буфер.
@@ -138,8 +154,9 @@ pub enum Error {
     /// Размер буфера или сообщения не помещается в C ABI.
     #[error("размер превышает u32")]
     LengthTooLarge,
-    /// C-аллокатор не смог создать соединение.
-    #[error("не удалось выделить соединение")]
+    /// Исчерпана куча этого процесса. Нехватка памяти у системы — это
+    /// [`Error::KernelCall`].
+    #[error("не хватило памяти в куче процесса")]
     Allocation,
     /// Ошибка создания локального ресурса или рабочего потока.
     #[error("ошибка ОС: {0}")]
@@ -152,8 +169,14 @@ pub enum Error {
     Core(i32),
 }
 
+/// Перевести код C. `ntstatus` спрашивается только при отказе системного вызова,
+/// сразу после него: следующий вызов того же объекта сменит ответ.
+///
 /// BUFFER_TOO_SMALL здесь остаётся Core: необходимый размер знает только recv.
-pub(super) const fn check(code: i32) -> Result<()> {
+/// HANDSHAKE_FAILED — тоже: ядро 3.0 его не возвращает.
+/// NO_FREE_SLOT не зависит от вида сервера, поэтому Busy у Single даёт само
+/// подключение.
+pub(super) fn check(code: i32, ntstatus: impl FnOnce() -> i32) -> Result<()> {
     match code {
         status::OK => Ok(()),
         status::INVALID_ARG => Err(Error::InvalidArgument),
@@ -168,7 +191,6 @@ pub(super) const fn check(code: i32) -> Result<()> {
         status::VERSION_MISMATCH => Err(Error::VersionMismatch),
         status::CORRUPTED => Err(Error::Corrupted),
         status::ALREADY_CONNECTED => Err(Error::Busy),
-        status::HANDSHAKE_FAILED => Err(Error::HandshakeFailed),
         status::NOT_CONNECTED => Err(Error::Disconnected(DisconnectReason::Unknown)),
         status::PEER_DIED => Err(Error::Disconnected(DisconnectReason::PeerDied)),
         status::QUEUE_FULL => Err(Error::Full),
@@ -178,8 +200,11 @@ pub(super) const fn check(code: i32) -> Result<()> {
         status::NO_FREE_SLOT => Err(Error::NoFreeSlot),
         status::REJECTED => Err(Error::Rejected),
         status::OBJECT_TYPE_MISMATCH => Err(Error::ObjectTypeMismatch),
-        status::NT => Err(Error::KernelCall),
+        status::NT => Err(Error::KernelCall { status: ntstatus() }),
         status::NO_MEMORY => Err(Error::Allocation),
+        status::UNTRUSTED => Err(Error::Untrusted),
+        status::SEND_CLOSED => Err(Error::SendClosed),
+        status::SECURITY_MISMATCH => Err(Error::SecurityMismatch),
         code => Err(Error::Core(code)),
     }
 }
@@ -187,17 +212,59 @@ pub(super) const fn check(code: i32) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const NO_MEMORY_IN_SYSTEM: i32 = 0xC000_009A_u32.cast_signed();
+
+    fn translate(code: i32) -> Result<()> {
+        check(code, || {
+            assert_eq!(code, status::NT, "NTSTATUS спрошен без отказа системы");
+            NO_MEMORY_IN_SYSTEM
+        })
+    }
     #[test]
     fn every_core_status_is_classified() {
-        assert!(check(status::OK).is_ok());
-        for code in status::INVALID_ARG..=status::NO_MEMORY {
-            let raw = matches!(check(code), Err(Error::Core(_)));
-            assert_eq!(raw, code == status::BUFFER_TOO_SMALL, "код {code}");
+        assert!(translate(status::OK).is_ok());
+        for code in status::INVALID_ARG..=status::SECURITY_MISMATCH {
+            let raw = matches!(translate(code), Err(Error::Core(_)));
+            let unnamed = [status::BUFFER_TOO_SMALL, status::HANDSHAKE_FAILED];
+            assert_eq!(raw, unnamed.contains(&code), "код {code}");
         }
+        assert!(matches!(translate(29), Err(Error::Core(29))));
+    }
+    /// Уход с непрочитанным и конец — разные ответы: приняв первый за второй,
+    /// приложение закроет соединение и потеряет последнее сообщение.
+    #[test]
+    fn unread_frames_are_not_reported_as_the_end() {
         assert!(matches!(
-            check(status::PEER_DIED),
-            Err(Error::Disconnected(DisconnectReason::PeerDied))
+            translate(status::SEND_CLOSED),
+            Err(Error::SendClosed)
         ));
-        assert!(matches!(check(26), Err(Error::Core(26))));
+        assert!(matches!(
+            translate(status::NOT_CONNECTED),
+            Err(Error::Disconnected(DisconnectReason::Unknown))
+        ));
+    }
+    #[test]
+    fn exhausted_heap_and_refusal_of_the_system_differ() {
+        assert!(matches!(
+            translate(status::NO_MEMORY),
+            Err(Error::Allocation)
+        ));
+        let error = translate(status::NT).unwrap_err();
+        assert!(
+            matches!(error, Error::KernelCall { status } if status == NO_MEMORY_IN_SYSTEM),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("0xc000009a"), "{error}");
+    }
+    #[test]
+    fn a_stranger_and_another_policy_differ() {
+        assert!(matches!(
+            translate(status::UNTRUSTED),
+            Err(Error::Untrusted)
+        ));
+        assert!(matches!(
+            translate(status::SECURITY_MISMATCH),
+            Err(Error::SecurityMismatch)
+        ));
     }
 }

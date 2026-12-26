@@ -1,4 +1,4 @@
-//! Права доступа к секции канала.
+//! Права доступа к секциям канала и дескриптор из записи SDDL.
 
 #[link(name = "kernel32")]
 // SAFETY: стандартные Windows ABI-сигнатуры, только для этого теста.
@@ -23,6 +23,31 @@ unsafe extern "system" {
         text: *mut *mut u16,
         length: *mut u32,
     ) -> i32;
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        text: *const u16,
+        revision: u32,
+        descriptor: *mut *mut std::ffi::c_void,
+        length: *mut u32,
+    ) -> i32;
+}
+
+/// SELF-RELATIVE дескриптор безопасности.
+pub fn descriptor(sddl: &str) -> std::sync::Arc<[u8]> {
+    let text: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+    let (mut descriptor, mut length) = (std::ptr::null_mut(), 0);
+    // SAFETY: запись завершена нулём, выходные адреса доступны.
+    let converted = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            text.as_ptr(),
+            1,
+            &raw mut descriptor,
+            &raw mut length,
+        )
+    };
+    assert_ne!(converted, 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: система вернула length байт; память живёт до конца процесса.
+    let bytes = unsafe { std::slice::from_raw_parts(descriptor.cast::<u8>(), length as usize) };
+    bytes.into()
 }
 
 /// DACL и метка целостности секции в записи SDDL.

@@ -6,7 +6,7 @@
 use std::io::Write;
 use std::time::Duration;
 use xshm::{
-    DispatchEvent, DispatchOptions, DispatchServer, DispatchWorker, Error, QueueLimits, Wait,
+    DispatchOptions, DispatchServer, DispatchWorker, DispatchWorkerEvent, QueueLimits, Wait,
 };
 
 /// Программа крейта: аргументы — место паники и имя лобби.
@@ -23,10 +23,10 @@ pub fn child() {
         let mut buffer = vec![0; 65535];
         let result = server.next_event(&mut buffer, Wait::For(Duration::from_secs(10)));
         // Сюда можно попасть, только если панику перехватили.
-        println!("{}", matches!(result, Err(Error::AdmissionPanicked)));
+        println!("{}", result.is_err());
     } else {
         let worker = DispatchWorker::start(&lobby, options, QueueLimits::default(), |_, event| {
-            if let DispatchEvent::Connected { .. } = event {
+            if let DispatchWorkerEvent::Connected { .. } = event {
                 panic!("callback");
             }
         });
@@ -42,7 +42,9 @@ mod tests {
     use std::io::Read;
     use std::path::Path;
     use std::process::{Command, Stdio};
-    use xshm::{Client, DispatchClientOptions, DispatchOptions, DispatchServer, Error};
+    use xshm::{
+        Client, ConnectBudget, DispatchClientOptions, DispatchOptions, DispatchServer, Error,
+    };
 
     /// Процесс завершён `abort`: STATUS_STACK_BUFFER_OVERRUN от `__fastfail`.
     const ABORTED: i32 = 0xC000_0409_u32.cast_signed();
@@ -104,7 +106,8 @@ mod tests {
             let output = child.stdout.as_mut().unwrap();
             output.read_exact(&mut started).unwrap();
             let options = DispatchClientOptions::default();
-            let connected = Client::connect_dispatch(&lobby, 1, "", options, None);
+            let connected =
+                Client::connect_dispatch(&lobby, 1, "", options, ConnectBudget::Attempt, None);
             let exit = child.wait_with_output().unwrap();
             let log = String::from_utf8_lossy(&exit.stderr);
             assert_eq!(exit.status.code(), Some(ABORTED), "{place}: {log}");
@@ -112,7 +115,7 @@ mod tests {
             assert!(exit.stdout.is_empty(), "панику перехватили");
             // Сервер умер: до ответа — отказ подключения, после — конец сессии.
             match connected {
-                Err(Error::Disconnected(_)) => {}
+                Err(Error::NotFound) => {}
                 Ok((mut client, _)) if place == "callback" => {
                     let wait = xshm::Wait::For(std::time::Duration::from_secs(5));
                     let ended = client.wait_readable(wait, None);

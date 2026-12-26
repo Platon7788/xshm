@@ -1,11 +1,13 @@
 //! Требования реального профайлера: ранний хук, владение политикой и обнаружение.
+mod common;
+use common::Deadline;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 use xshm::{
-    Client, ClientEvent, ClientWorker, DispatchClientOptions, DispatchEvent, DispatchOptions,
-    DispatchWorker, Error, QueueLimits, Security, lobby_exists,
+    Client, ClientEvent, ClientWorker, ConnectBudget, DispatchClientOptions, DispatchOptions,
+    DispatchWorker, DispatchWorkerEvent, Error, QueueLimits, Security, Wait,
 };
 thread_local! { static MARKED: Cell<bool> = const { Cell::new(false) }; }
 fn mark() {
@@ -23,11 +25,17 @@ fn name() -> String {
     )
 }
 fn connect(name: &str) -> xshm::Result<Client> {
-    Client::connect_dispatch(name, 1, "profiler", DispatchClientOptions::default(), None)
+    let options = DispatchClientOptions::default();
+    Client::connect_dispatch(name, 1, "profiler", options, ConnectBudget::Attempt, None)
         .map(|result| result.0)
+}
+fn assert_no_server(name: &str) {
+    let result = connect(name).map(drop);
+    assert!(matches!(result, Err(Error::NotFound)), "{result:?}");
 }
 #[test]
 fn both_workers_run_creator_hook_before_callbacks_and_restore_no_global_policy() {
+    let _deadline = Deadline::start();
     let name = name();
     xshm::set_thread_start_hook(Some(mark));
     let (tx, rx) = mpsc::channel();
@@ -36,7 +44,7 @@ fn both_workers_run_creator_hook_before_callbacks_and_restore_no_global_policy()
         DispatchOptions::default(),
         QueueLimits::default(),
         move |_, event| {
-            if let DispatchEvent::Connected { .. } = event {
+            if let DispatchWorkerEvent::Connected { .. } = event {
                 tx.send(MARKED.get()).unwrap();
             }
         },
@@ -59,6 +67,7 @@ fn both_workers_run_creator_hook_before_callbacks_and_restore_no_global_policy()
 }
 #[test]
 fn startup_hook_panic_is_reported_and_does_not_leave_lobby_or_session() {
+    let _deadline = Deadline::start();
     let name = name();
     xshm::set_thread_start_hook(Some(fail_hook));
     let result = DispatchWorker::start(
@@ -69,7 +78,7 @@ fn startup_hook_panic_is_reported_and_does_not_leave_lobby_or_session() {
     );
     xshm::set_thread_start_hook(None);
     assert!(matches!(result, Err(Error::WorkerPanicked)));
-    assert!(!lobby_exists(&name, None).unwrap());
+    assert_no_server(&name);
     let mut server = DispatchWorker::start(
         &name,
         DispatchOptions::default(),
@@ -81,14 +90,17 @@ fn startup_hook_panic_is_reported_and_does_not_leave_lobby_or_session() {
     xshm::set_thread_start_hook(Some(fail_hook));
     let result = ClientWorker::spawn(client, QueueLimits::default(), |_, _| {});
     xshm::set_thread_start_hook(None);
-    assert!(matches!(result, Err(Error::WorkerPanicked)));
-    // Следующий клиент регистрируется после освобождения предыдущей сессии.
+    let refused = result.unwrap_err();
+    assert!(matches!(refused.error(), Error::WorkerPanicked));
+    drop(refused);
+    // Ошибка закрыла соединение, которое держала.
     drop(connect(&name).unwrap());
     server.stop().unwrap();
-    assert!(!lobby_exists(&name, None).unwrap());
+    assert_no_server(&name);
 }
 #[test]
 fn dispatch_copies_custom_descriptor_before_future_channel_creation() {
+    let _deadline = Deadline::start();
     let name = name();
     let mut bytes = vec![0; 20];
     bytes[0] = 1;
@@ -101,7 +113,7 @@ fn dispatch_copies_custom_descriptor_before_future_channel_creation() {
     let (tx, rx) = mpsc::channel();
     let mut server =
         DispatchWorker::start(&name, options, QueueLimits::default(), move |_, event| {
-            if let DispatchEvent::Connected { .. } = event {
+            if let DispatchWorkerEvent::Connected { .. } = event {
                 tx.send(()).unwrap();
             }
         })
@@ -110,14 +122,14 @@ fn dispatch_copies_custom_descriptor_before_future_channel_creation() {
         weak.upgrade().is_none(),
         "Rust-источник политики уже освобождён"
     );
-    assert!(lobby_exists(&name, None).unwrap());
     drop(connect(&name).unwrap());
     rx.recv_timeout(Duration::from_secs(5)).unwrap();
     server.stop().unwrap();
-    assert!(!lobby_exists(&name, None).unwrap());
+    assert_no_server(&name);
 }
 #[test]
 fn malformed_descriptor_and_nul_lobby_are_errors() {
+    let _deadline = Deadline::start();
     let mut options = DispatchOptions::default();
     options.channel.security = Security::Descriptor(Arc::from([0u8; 3]));
     assert!(matches!(
@@ -125,13 +137,14 @@ fn malformed_descriptor_and_nul_lobby_are_errors() {
         Err(Error::InvalidConfig)
     ));
     assert!(matches!(
-        lobby_exists("bad\0name", None),
+        connect("bad\0name"),
         Err(Error::NameContainsNul(_))
     ));
 }
 
 #[test]
 fn completion_timeout_preserves_command_and_rejects_wait_from_callback() {
+    let _deadline = Deadline::start();
     let name = name();
     let (peer_tx, peer_rx) = mpsc::channel();
     let (release, gate) = mpsc::channel();
@@ -141,13 +154,13 @@ fn completion_timeout_preserves_command_and_rejects_wait_from_callback() {
         DispatchOptions::default(),
         QueueLimits::default(),
         move |sender, event| {
-            if let DispatchEvent::Connected { peer, .. } = event {
+            if let DispatchWorkerEvent::Connected { peer, .. } = event {
                 peer_tx.send(peer.clone()).unwrap();
                 gate.recv_timeout(Duration::from_secs(5)).unwrap();
                 let completion = sender.submit_try_send(&peer, b"second").unwrap();
                 self_tx
                     .send(matches!(
-                        completion.wait_timeout(Duration::ZERO),
+                        completion.wait(Wait::Immediate),
                         Err(Error::WouldDeadlock)
                     ))
                     .unwrap();
@@ -159,7 +172,7 @@ fn completion_timeout_preserves_command_and_rejects_wait_from_callback() {
     let peer = peer_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let completion = server.sender().submit_try_send(&peer, b"first").unwrap();
     assert!(matches!(
-        completion.wait_timeout(Duration::ZERO),
+        completion.wait(Wait::Immediate),
         Err(Error::Timeout)
     ));
     release.send(()).unwrap();
@@ -167,7 +180,7 @@ fn completion_timeout_preserves_command_and_rejects_wait_from_callback() {
     let mut bytes = [0; 16];
     for expected in [b"first".as_slice(), b"second".as_slice()] {
         client
-            .wait_readable(xshm::Wait::For(Duration::from_secs(5)), None)
+            .wait_readable(Wait::For(Duration::from_secs(5)), None)
             .unwrap();
         let len = client.receive_into(&mut bytes).unwrap();
         assert_eq!(&bytes[..len], expected);

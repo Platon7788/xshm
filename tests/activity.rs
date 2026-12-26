@@ -1,7 +1,9 @@
 //! Типизированная граница комбинированного ожидания C, без повторения протокола.
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
-use xshm::{CancellationToken, ChannelConfig, Client, Error, RingConfig, Server, Wait};
+use xshm::{
+    CancellationToken, ChannelConfig, Client, Error, RingConfig, Server, ServerTrust, Wait,
+};
 
 #[test]
 fn activity_reports_both_directions_and_does_not_block_receive_on_full_tx() {
@@ -21,7 +23,7 @@ fn activity_reports_both_directions_and_does_not_block_receive_on_full_tx() {
     config.layout.c2s = ring;
     let mut server = Server::bind(&name, config).unwrap();
     let worker = std::thread::spawn(move || {
-        Client::connect(&name, Wait::For(Duration::from_secs(5)), None).unwrap()
+        Client::connect(&name, ServerTrust::SameUser, Duration::from_secs(5), None).unwrap()
     });
     let mut session = server
         .accept(Wait::For(Duration::from_secs(5)), None)
