@@ -422,6 +422,12 @@ impl Server {
     /// `NameCollision` бывает и без второго сервера: копию описателя прежнего ещё
     /// держит другой процесс, например монитор, или прежний умирает, а открыть его
     /// нельзя. Помогает повтор чуть позже.
+    ///
+    /// Под именем `Global\` процесс без `SeCreateGlobalPrivilege` сервером не
+    /// станет: [`Error::AccessDenied`] сразу. Есть ли там сервер, этот код не
+    /// говорит. Программа, которая хочет быть сервером, а если не вышло —
+    /// клиентом, подключается и после него, со сроком; к серверу другого
+    /// пользователя — с [`ServerTrust::AnyUser`](crate::ServerTrust::AnyUser).
     pub fn bind(name: &str, config: ChannelConfig) -> Result<Self> {
         let name = CString::new(name)?;
         let raw_config = config.raw()?;
