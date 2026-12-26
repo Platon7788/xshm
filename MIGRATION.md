@@ -33,9 +33,12 @@
 - Rust: Rust 1.100 или новее, `XIPC_SOURCE_DIR` — папка `ipc` нового xhook, либо
   `XIPC_SDK_PREFIX` — установленный SDK 3.x. Старое ядро останавливает сборку.
 - CMake: `find_package(xipc 3 CONFIG REQUIRED)`; запрос версии 2 новый SDK отклонит.
-- **CMake через xhook:** `find_package(xhook)` с целью `xhook::ipc` версию xipc не
-  проверяет, и та же строка молча даст 3.0. То же у `find_package(xipc)` без версии.
-  Пока переходите, поставьте в коде проверку:
+- CMake через xhook: `find_package(xhook 3 CONFIG REQUIRED)`; запросы 2 и 2.1 новый
+  пакет отклонит. Номер xhook поднят из-за ядра обмена, API перехватов прежний. Если
+  нужны только перехваты, поменяйте номер в `find_package` и в своей проверке
+  `XHOOK_VERSION_MAJOR`, если она есть.
+- **`find_package(xhook)` и `find_package(xipc)` без номера версию не проверяют**, и та
+  же строка молча даст xipc 3.0. Пока переходите, поставьте в коде проверку:
 
   ```c
   #include <xipc/xipc.h>
