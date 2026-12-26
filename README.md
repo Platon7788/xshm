@@ -1,6 +1,6 @@
 # xshm 1.2
 
-Safe Rust IPC for Windows over the single **xipc C core**, 2.3.1 or a later 2.x.
+Safe Rust IPC for Windows over the single **xipc C core**, 2.3.2 or a later 2.x.
 C and C++ use the same core directly; Rust adds ownership, checked lifetimes,
 cancellation and bounded background workers. The C sources live in
 [`xhook/ipc`](https://github.com/Platon7788/xhook/tree/main/ipc).
@@ -17,7 +17,7 @@ MSVC C/C++ tools. Set exactly one input:
 $env:XIPC_SOURCE_DIR = 'D:/GitHub/VsProjects/xhook/ipc'
 cargo test --workspace
 # Alternatively: unset XIPC_SOURCE_DIR and set XIPC_SDK_PREFIX to an
-# installed hosted Release SDK (xipc 2.3.1 or a later 2.x).
+# installed hosted Release SDK (xipc 2.3.2 or a later 2.x).
 ```
 
 The SDK architecture and static/dynamic Release CRT must match Rust.

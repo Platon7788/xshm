@@ -415,7 +415,7 @@ fn a_changed_header_stops_the_build() {
     }
 }
 
-/// Ядра 2.2 и 2.3.0 подходят по ABI, но ведут себя иначе, чем обещает xshm: без
+/// Ядра 2.2, 2.3.0 и 2.3.1 подходят по ABI, но ведут себя иначе, чем обещает xshm: без
 /// проверки версии сборка прошла бы молча.
 #[test]
 #[ignore = "отдельные сборки cargo, несколько секунд"]
@@ -426,7 +426,7 @@ fn a_core_older_than_the_minimum_stops_the_build() {
     copy.set("XIPC_SDK_PREFIX", &prefix);
     let header = prefix.join("include/xipc/types.h");
     let text = fs::read_to_string(&header).unwrap();
-    for (name, minor, patch) in [("2.2.9", 2, 9), ("2.3.0", 3, 0)] {
+    for (name, minor, patch) in [("2.2.9", 2, 9), ("2.3.0", 3, 0), ("2.3.1", 3, 1)] {
         let old: String = text
             .lines()
             .map(|line| match line.split_whitespace().nth(1) {
@@ -439,7 +439,7 @@ fn a_core_older_than_the_minimum_stops_the_build() {
         let (success, text) = copy.build();
         assert!(
             !success
-                && text.contains("нужен xipc 2.3.1 или новее")
+                && text.contains("нужен xipc 2.3.2 или новее")
                 && text.contains(&format!("объявляет {name}")),
             "{name}: {text}"
         );

@@ -234,12 +234,13 @@ fn main() {
         })
     };
     let (minor, patch) = (number("XIPC_VERSION_MINOR"), number("XIPC_VERSION_PATCH"));
-    // ABI у 2.2 и 2.3.0 тот же, но обещания xshm (коды подключения, выбор слота
-    // Multi, конечная работа вызова при враждебном пире) выполняет только 2.3.1.
+    // ABI у 2.2, 2.3.0 и 2.3.1 тот же, но обещания xshm (коды подключения, выбор
+    // слота Multi, конечная работа вызова при враждебном пире, одновременное
+    // открытие пространства имён) выполняет только 2.3.2.
     let shown = |n: Option<u32>| n.map_or_else(|| "?".into(), |n| n.to_string());
     assert!(
-        minor.zip(patch).is_some_and(|version| version >= (3, 1)),
-        "нужен xipc 2.3.1 или новее, а {} объявляет 2.{}.{}",
+        minor.zip(patch).is_some_and(|version| version >= (3, 2)),
+        "нужен xipc 2.3.2 или новее, а {} объявляет 2.{}.{}",
         header.display(),
         shown(minor),
         shown(patch)
