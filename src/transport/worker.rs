@@ -763,6 +763,8 @@ impl DispatchSender {
         if u32::try_from(len).is_err() {
             return Err(Error::LengthTooLarge);
         }
+        // Отказ lock не ждёт. Под ним проверка повторяется: место могли занять.
+        self.0.admit(len)?;
         let place = {
             let _queue = self.0.lock();
             self.0.admit(len)?;
@@ -1569,8 +1571,11 @@ pub(super) mod tests {
         let (done_tx, done_rx) = mpsc::channel();
         let guard = sender.0.lock();
         let shared = sender.0.clone();
+        let (other, target) = (sender.clone(), peer);
         let worker = thread::spawn(move || {
-            assert!(shared.admit(1).is_err());
+            // Отказ, park и следующая команда обходятся без lock.
+            let refused = other.submit_try_send(&target, &[4]);
+            assert!(matches!(refused, Err(Error::Full)));
             let mut backlog = Backlog {
                 taken,
                 ..Backlog::default()

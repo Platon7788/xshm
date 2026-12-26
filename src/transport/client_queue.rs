@@ -153,6 +153,8 @@ impl ClientSender {
         if u32::try_from(len).is_err() {
             return Err(Error::LengthTooLarge);
         }
+        // Отказ lock не ждёт. Под ним проверка повторяется: место могли занять.
+        self.0.admit(len)?;
         let place = {
             let _queue = self.0.lock();
             self.0.admit(len)?;
