@@ -1,5 +1,124 @@
 # Изменения
 
+## 2.0.0 — не выпущена
+
+Ядро — xipc 3.0. **С 1.x не соединяется: обе стороны канала обновляются вместе.** Как
+перейти, по шагам и с таблицей имён, — в [MIGRATION.md](MIGRATION.md).
+
+Собирается только с xipc 3.0.0 или новее (3.x): ядро 2.x и ядро 4.0 останавливают
+сборку с названием найденной версии.
+
+### Что стало лучше
+
+- У каждой сессии своя память. Замерший клиент, очнувшись, больше не может повредить
+  данные следующего: остаток, названный в 1.2.0, закрыт.
+- Сервер запускается заново, пока клиенты прежнего ещё не закрыли свои соединения.
+- Замерший посреди подключения клиент не мешает остальным войти.
+- Последнее сообщение не теряется: `Error::SendClosed` отличает «отправлять некому» от
+  «читать больше нечего».
+- Клиент проверяет, кто создал сервер, до первого чтения (`ServerTrust`).
+- `ServerWatch` ждёт появления и конца сервера, в том числе убитого.
+- У отказов системы есть NTSTATUS: `Error::KernelCall { status }`.
+- Multi и Dispatch сообщают о месте событием `Writable`, опрашивать не нужно.
+- `DispatchSender` получил lossless, а оба worker — досылку: `stop_after_drain`.
+- Паника обработчика допуска отклоняет одного клиента, сервер работает дальше.
+
+### Подключение
+
+- `Client::connect` и `connect_in` берут `ServerTrust` и срок рукопожатия вместо `Wait`;
+  `connect_dispatch` — ещё и общий срок `ConnectBudget`.
+- `connect_multi` берёт `ClientConnectOptions`, `MultiClientOptions` удалён.
+- В параметрах клиента `trust` вместо `security`. `retry_delay`, `lobby_timeout`,
+  `response_timeout` и `channel_timeout` удалены; у Dispatch появились
+  `handshake_timeout`, `discovery_fallback` и `when_full`.
+- Ждут только сервера и места. Нет доступа, другая версия, чужой сервер, отказ системы —
+  ошибка сразу, и при бесконечном сроке.
+- Истёкший срок `connect_when_available` и `connect_multi` — всегда `Timeout`; раньше
+  бывали `NotFound`, `Busy` и `NoFreeSlot`. Одна попытка возвращает их по-прежнему.
+- `handshake_timeout` — от 1 мс до 10 минут, иначе `InvalidArgument`.
+  `discovery_fallback` не длиннее 10 с, `None` больше не отключает проверку.
+- `DispatchConnectionInfo` несёт `server` вместо `channel_name`. Добавлены
+  `Client::server_instance` и тип `ServerInstance`.
+- `is_connected`, `layout`, `peer_pid` берут `&self`. Добавлен `check_peer`.
+
+### Ошибки
+
+- `KernelCall` стал `KernelCall { status }`. Отказ ожидания сессию больше не кончает.
+- Добавлены `SendClosed`, `Untrusted`, `SecurityMismatch`.
+- Удалены `AdmissionPanicked` и `HandshakeFailed`.
+- Сервер, остановленный или умерший посреди подключения, — `NotFound`.
+
+### Серверы
+
+- `bind` после гибели прежнего сервера ждёт, пока исчезнут его объекты: обычно 10 мс, в
+  худшем случае 6,3 с, в приватном пространстве и дольше. Он может вернуть
+  `SecurityMismatch` и `Untrusted`.
+- `Server::accept` при нехватке памяти называет её: `Allocation` или `KernelCall`.
+- `send_overwriting` у Multi и Dispatch возвращает число вытесненных сообщений.
+- Добавлены `request_writable` и события `Writable`.
+- `DispatchOptions`: `registration_timeout` вместо `lobby_timeout`,
+  `channel_connect_timeout` и `lobby_layout`.
+- `DispatchEvent::Fault` несёт `registration`; `DispatchEvent::Failed` удалён, он есть
+  только у worker. О клиенте, который не вошёл, `Fault` больше не приходит: ресурсы,
+  заведённые в допуске, по нему не освободить.
+- Число мест вне 1..=256 — `InvalidArgument`. `receive_batch: 0` означает 32.
+- `disconnect` клиента, ушедшего раньше, сообщает его причину, а не `Local`.
+- `Debug` событий печатает длину сообщения, а не содержимое.
+- Single и Multi с одним именем рядом больше не живут.
+
+### Worker
+
+- `CommandCompletion<T>`: у отправок `Sent { overwritten }`; `#[must_use]`.
+  `wait(Wait)` вместо `wait()` и `wait_timeout`, `result_timeout(Wait)`.
+- `ClientWorker::spawn` при отказе возвращает соединение: `SpawnError::into_parts`.
+- `ClientEvent::Writable` называет отправителя, получившего `Full`: `SenderId`.
+- `DispatchWorker` отдаёт `DispatchWorkerEvent`. Добавлены `submit_lossless` и
+  `submit_lossless_owned`.
+- `submit_disconnect` не ждёт отложенных lossless-команд.
+- `stop_after_drain` досылает очередь и возвращает `DrainOutcome`; `stop` по-прежнему
+  отменяет её.
+- Уход пира завершает команды в очереди с `Disconnected(reason)`, а не `WorkerStopped`.
+- Есть `From<OwnedSendError> for Error`; буфер при этом теряется.
+
+### Пространства, маяки, наблюдение
+
+- `PrivateNamespace::open(boundary)` и `open_allow_low(boundary)`. Значение только
+  описывает пространство: держат его серверы, подключения и маяки.
+- `Beacon` 2.0 и 1.x не слышат друг друга. `Beacon::clear_if_stale` и `lobby_exists`
+  удалены, их заменяет `ServerWatch`.
+- `Security::Descriptor`: клиенту нужны права `0x0012_0007` вместо `0x0010_0007`.
+- Сервер с меткой Low в приватном пространстве не запускается.
+
+### xipc-sys 3.0.0
+
+Для тех, кто зовёт C ABI напрямую. Смысл вызовов описан в заголовках xipc 3.0.
+
+- Допуск Dispatch — поле `decide`, и `AdmitFn` возвращает `AdmitVerdict`, а не
+  `bool`: `verdict::ADMIT` = 1, `REJECT` = 2, `ERROR` = 0.
+- `Multi` и `Dispatch` создаёт `*_alloc()` без параметров, хранилища слотов нет:
+  `MultiSlot` и `DispatchSlot` удалены. Поэтому `xipc_multi_start` и
+  `xipc_dispatch_server_start` не берут слотов, а вторая — и их числа: его задаёт
+  `max_clients`.
+- Вызовы Multi о клиенте берут после `slot` номер сессии `session: u64`, а
+  `xipc_multi_send` и `xipc_dispatch_send` — ещё `overwritten`.
+- `MultiClientOptions` удалён, Single и Multi берут `ClientWaitOptions`. Вместо
+  `security` у клиента `trust`. `xipc_dispatch_connect` берёт соединение первым,
+  у него есть общий срок и больше нет `channel_name`.
+- `xipc_namespace_open` берёт `allow_low` вместо `alias` и `security`.
+- Сроки: у сервера Dispatch — `registration_timeout_ms`, у клиента —
+  `handshake_timeout_ms` и `discovery_fallback_ms`; `when_full` выбирает, ждать ли
+  места. `lobby_timeout_ms`, `response_timeout_ms`, `channel_timeout_ms`,
+  `channel_connect_timeout_ms`, `slot_timeout_ms`, `retry_delay_ms` и
+  `lobby_layout` удалены.
+- В событиях Multi и Dispatch появились `session` и `ntstatus`.
+- `xipc_wait_any` и `xipc_process_exit_open` отдают NTSTATUS.
+- Новое: `ServerWatch`, `xipc_conn_server_instance`, `xipc_conn_check_peer`,
+  `*_request_writable` с событием `event::WRITABLE`, `*_last_ntstatus`, коды
+  `UNTRUSTED`, `SEND_CLOSED` и `SECURITY_MISMATCH`; `CORE_VERSION` — версия ядра, с
+  которым собран крейт.
+- Удалены `xipc_lobby_exists`, `xipc_beacon_clear_if_stale`,
+  `xipc_conn_generation` и `xipc_multi_client_options_default`.
+
 ## 1.2.2 — 2026-12-26
 
 Выпускается вместе с xipc 2.3.2 и собирается только с ним или новее (2.x).
