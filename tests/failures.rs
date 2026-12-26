@@ -2,6 +2,8 @@
 mod common;
 #[path = "common/foreign.rs"]
 mod foreign;
+#[path = "common/low.rs"]
+mod low;
 #[path = "common/sddl.rs"]
 mod sddl;
 #[path = "common/segment.rs"]
@@ -155,6 +157,8 @@ fn a_descriptor_of_1_x_lacks_the_right_to_read_the_owner() {
     connecting.join().unwrap().unwrap();
 }
 
+/// Ответ дочернего процесса, который остался на уровне родителя.
+const NOT_LOW: &str = "дочерний процесс не Low";
 const ROLE: &str = "XSHM_FAILURES_TEST_ROLE";
 const CHANNEL: &str = "XSHM_FAILURES_TEST_CHANNEL";
 
@@ -169,6 +173,14 @@ fn child_process() {
         // Родитель убивает процесс; EOF означает, что умер сам родитель.
         let _eof = std::io::stdin().read(&mut [0]);
     };
+    if role.starts_with("low-") {
+        let level = low::become_low();
+        if level != low::LOW {
+            let answer = format!("{NOT_LOW}: {level:#x}");
+            std::io::stderr().write_all(answer.as_bytes()).unwrap();
+            return;
+        }
+    }
     match role.as_str() {
         "client" | "multi-client" => {
             let mut client = if role == "client" {
@@ -206,9 +218,18 @@ fn child_process() {
             };
             std::io::stderr().write_all(answer.as_bytes()).unwrap();
         }
-        // Сервер с меткой Low под общедоступным именем.
-        "low-server" => {
-            let answer = match Server::bind(&channel, ChannelConfig::default()) {
+        // Сервер с меткой Low: под общедоступным именем и в двух пространствах.
+        "low-server" | "low-server-plain" | "low-server-allowed" => {
+            let namespace = match role.as_str() {
+                "low-server-plain" => Some(PrivateNamespace::open(&channel).unwrap()),
+                "low-server-allowed" => Some(PrivateNamespace::open_allow_low(&channel).unwrap()),
+                _ => None,
+            };
+            let config = ChannelConfig {
+                namespace,
+                ..ChannelConfig::default()
+            };
+            let answer = match Server::bind(&channel, config) {
                 Ok(server) => {
                     std::io::stderr().write_all(b"+").unwrap();
                     wait_for_kill();
@@ -227,10 +248,7 @@ fn child_process() {
 struct Peer(Child);
 impl Peer {
     fn start(role: &str, channel: &str) -> Self {
-        Self::start_from(&std::env::current_exe().unwrap(), role, channel)
-    }
-    fn start_from(program: &std::path::Path, role: &str, channel: &str) -> Self {
-        let child = Command::new(program)
+        let child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "child_process", "--test-threads=1"])
             .env(ROLE, role)
             .env(CHANNEL, channel)
@@ -241,6 +259,12 @@ impl Peer {
             .spawn()
             .unwrap();
         Self(child)
+    }
+    /// Всё, что процесс сказал до своего конца.
+    fn answer(mut self) -> std::io::Result<String> {
+        let mut answer = String::new();
+        self.0.stderr.take().unwrap().read_to_string(&mut answer)?;
+        Ok(answer)
     }
     /// Убить клиента, когда его сообщение уже в кольце.
     fn kill_after_its_frame(mut self) {
@@ -257,66 +281,67 @@ impl Drop for Peer {
     }
 }
 
-/// Копия этой программы с меткой Low: процесс из неё идёт с той же меткой.
-struct LowProgram(std::path::PathBuf);
-impl LowProgram {
-    fn new() -> Self {
-        // Своя у каждого теста: они идут параллельно, а запущенный файл не заменить.
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        let file = format!("xshm_low_{}_{number}.exe", std::process::id());
-        let program = Self(std::env::temp_dir().join(file));
-        std::fs::copy(std::env::current_exe().unwrap(), &program.0).unwrap();
-        let labelled = Command::new("icacls")
-            .arg(&program.0)
-            .args(["/setintegritylevel", "L"])
-            .creation_flags(0x0800_0000)
-            .output()
-            .unwrap();
-        assert!(labelled.status.success(), "{labelled:?}");
-        program
-    }
-}
-impl Drop for LowProgram {
-    fn drop(&mut self) {
-        let _busy = std::fs::remove_file(&self.0);
-    }
-}
-
-/// Процесс Low входит только в пространство, открытое для Low, хотя политика
-/// сервера пускает его в обоих случаях. Сервер всё это время принимает: иначе
-/// впущенный по ошибке клиент выглядел бы отвергнутым.
+/// Процесс Low входит, только если его пускают оба: и пространство, и политика
+/// сервера. Сервер всё это время принимает: иначе впущенный по ошибке клиент
+/// выглядел бы отвергнутым.
 #[test]
-fn a_low_process_enters_only_a_namespace_opened_for_it() {
+fn a_low_process_enters_only_where_both_the_namespace_and_the_channel_let_it_in() {
     let _deadline = Deadline::start();
-    let program = LowProgram::new();
-    for (role, expected) in [("low-allowed", "connected"), ("low-refused", "refused: ")] {
+    for (space, channel) in [(false, false), (false, true), (true, false), (true, true)] {
         let boundary = name();
-        let namespace = if role == "low-allowed" {
+        let namespace = if space {
             PrivateNamespace::open_allow_low(&boundary)
         } else {
             PrivateNamespace::open(&boundary)
         };
         let config = ChannelConfig {
-            security: Security::CurrentUserAllowLow,
+            security: if channel {
+                Security::CurrentUserAllowLow
+            } else {
+                Security::CurrentUser
+            },
             namespace: Some(namespace.unwrap()),
             ..ChannelConfig::default()
         };
         let mut server = Server::bind("channel", config).unwrap();
         let cancel = CancellationToken::new().unwrap();
-        let answer = std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             let accepting = scope.spawn(|| server.accept(Wait::Infinite, Some(&cancel)).map(drop));
-            let mut child = Peer::start_from(&program.0, role, &boundary);
-            let mut answer = String::new();
-            let mut output = child.0.stderr.take().unwrap();
-            let read = output.read_to_string(&mut answer);
+            let role = if space { "low-allowed" } else { "low-refused" };
+            let answer = Peer::start(role, &boundary).answer();
             cancel.cancel().unwrap();
             let accepted = accepting.join().unwrap();
-            read.unwrap();
-            assert_eq!(accepted.is_ok(), role == "low-allowed", "{answer}");
-            answer
+            let answer = answer.unwrap();
+            let expected = if space && channel {
+                "connected"
+            } else {
+                "refused: AccessDenied"
+            };
+            assert_eq!(answer, expected, "{space} {channel}");
+            assert_eq!(accepted.is_ok(), space && channel, "{space} {channel}");
         });
-        assert!(answer.starts_with(expected), "{role}: {answer}");
+    }
+}
+
+/// Имя пространства процесс Low не занимает, даже если пришёл первым: его сервер
+/// не запускается ни с допуском Low, ни без него, а сервер Medium — запускается.
+#[test]
+fn a_low_process_never_takes_the_name_of_a_namespace() {
+    let _deadline = Deadline::start();
+    for (role, space) in [("low-server-plain", false), ("low-server-allowed", true)] {
+        let boundary = name();
+        let answer = Peer::start(role, &boundary).answer().unwrap();
+        assert_eq!(answer, "AccessDenied", "{role}");
+        let namespace = if space {
+            PrivateNamespace::open_allow_low(&boundary)
+        } else {
+            PrivateNamespace::open(&boundary)
+        };
+        let config = ChannelConfig {
+            namespace: Some(namespace.unwrap()),
+            ..ChannelConfig::default()
+        };
+        drop(Server::bind("channel", config).unwrap());
     }
 }
 
@@ -325,16 +350,15 @@ fn a_low_process_enters_only_a_namespace_opened_for_it() {
 #[test]
 fn a_server_of_low_integrity_is_never_trusted() {
     let _deadline = Deadline::start();
-    let program = LowProgram::new();
     let channel = name();
-    let mut child = Peer::start_from(&program.0, "low-server", &channel);
+    let mut child = Peer::start("low-server", &channel);
     let mut output = child.0.stderr.take().unwrap();
-    let mut started = [0];
+    let mut started = vec![0];
     output.read_exact(&mut started).unwrap();
-    if started != *b"+" {
-        let mut rest = String::new();
-        output.read_to_string(&mut rest).unwrap();
-        panic!("сервер Low не запустился: {}{rest}", char::from(started[0]));
+    if started != b"+" {
+        output.read_to_end(&mut started).unwrap();
+        let answer = String::from_utf8_lossy(&started);
+        panic!("сервер Low не запустился: {answer}");
     }
     for trust in [ServerTrust::SameUser, ServerTrust::AnyUser] {
         let result = Client::connect(&channel, trust, LIMIT, None).map(drop);

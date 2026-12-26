@@ -38,6 +38,9 @@ pub struct PrivateNamespace(Arc<NamespaceInner>);
 impl PrivateNamespace {
     /// Пространство для процессов этого пользователя с меткой от Medium.
     ///
+    /// Процесс Low с таким описанием внутрь не войдёт: сервер, клиент и маяк
+    /// получат [`Error::AccessDenied`], какой бы ни была политика канала.
+    ///
     /// Пустая граница и граница с `\` — [`Error::InvalidConfig`].
     pub fn open(boundary: &str) -> Result<Self> {
         Self::describe(boundary, false)
