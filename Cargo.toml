@@ -21,7 +21,7 @@ name = "xshm"
 crate-type = ["rlib"]
 
 [dependencies]
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 xipc-sys = { path = "crates/xipc-sys" }
 
 [lints]
