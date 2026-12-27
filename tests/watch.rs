@@ -301,6 +301,8 @@ fn thread_time() -> Duration {
 fn a_waiting_watch_costs_no_processor_time() {
     let _deadline = Deadline::start();
     const LONG: Duration = Duration::from_secs(10);
+    // Срок ядра считается по тактам системных часов и может выйти на такт раньше.
+    const TICK: Duration = Duration::from_millis(17);
     let name = name();
     let _server = Server::bind(&name, ChannelConfig::default()).unwrap();
     let measure = |wait: &mut dyn FnMut() -> Result<(), Error>| {
@@ -308,7 +310,7 @@ fn a_waiting_watch_costs_no_processor_time() {
         let result = wait();
         let spent = thread_time() - before;
         assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
-        assert!(started.elapsed() >= LONG);
+        assert!(started.elapsed() >= LONG - TICK);
         assert!(spent < Duration::from_millis(50), "{spent:?}");
     };
     std::thread::scope(|scope| {
